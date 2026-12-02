@@ -36,6 +36,8 @@ class FindOptions:
     srt: bool = True
     llm: bool = False
     weights: dict = field(default_factory=dict)
+    vision: str = "off"           # off | motion (keyframe motion curve) | auto (+ OCR around candidates)
+    nice: int = 19                # niceness for the screen-reading decoders
     log: bool = True
     progress: Optional[Callable[[str, float], None]] = None  # (stage, 0..1) for the dashboard
 
@@ -118,20 +120,54 @@ def find(input_path: str, opts: FindOptions) -> dict:
         curves["scene"] = signals.events_to_curve([(t, 1.0) for t in cuts], n, spread=1)
         used.append(f"scene cuts ({len(cuts)})")
 
+    motion = None
+    if opts.vision in ("motion", "auto") and media.has_video(input_path):
+        from . import vision as _v
+        _log(opts, "reading the screen: keyframe motion ...", 0.76)
+        mo = _v.keyframe_motion(input_path, opts.start, dur, nice=opts.nice)
+        if len(mo) and (mo > 0).sum() >= 30:
+            motion = np.zeros(n)
+            motion[: min(n, len(mo))] = mo[:n]
+            curves["motion"] = motion
+            used.append("screen motion (keyframes)")
+
     curves = {k: (np.asarray(v)[:n] if v is not None else None) for k, v in curves.items()}
     combined, parts = signals.combine(curves, opts.weights)
-    peaks = signals.find_peaks(combined, top_k=opts.candidates, min_gap=opts.min_gap, parts=parts)
+    n_cand = opts.candidates * (2 if motion is not None else 1)
+    peaks = signals.find_peaks(combined, top_k=n_cand, min_gap=opts.min_gap, parts=parts)
     _log(opts, f"{len(peaks)} peaks", 0.85)
 
     sentences = story.sentences_from_words(words)
+    ocr_on = False
+    if opts.vision == "auto" and motion is not None:
+        from . import vision as _v
+        ocr_on = _v.ocr_available()
+        if not ocr_on:
+            _log(opts, "OCR not installed (pip install storycut[visual]): motion only")
+        else:
+            used.append("screen OCR (HUD counters, banners)")
     windows: List[Window] = []
-    for p in peaks:
+    for i, p in enumerate(peaks):
         w = story.expand_window(p, sentences, target=opts.target, max_len=opts.max_len, min_len=opts.min_len,
                                 media_end=float(n), scene_cuts=cuts)
+        ge, fight = None, None
+        if motion is not None:
+            ge = []
+            if ocr_on:
+                _log(opts, f"reading HUD around candidate {i + 1}/{len(peaks)} ...", 0.86 + 0.1 * i / max(1, len(peaks)))
+                sc = _v.Scanner(ocr=True, fps=1.0, nice=opts.nice)
+                a0 = max(0.0, w.start - opts.max_len * 0.5)
+                sc.scan(input_path, opts.start + a0, opts.start + min(float(n), w.end + 20.0), shift=opts.start)
+                ge = sc.events
+            fight = _v.fight_span(ge, motion, p.t, lookback=opts.max_len * 0.8)
+            wa = _v.first_win(ge, (fight or (p.t, p.t))[0] - 1.0, (fight or (p.t, p.t))[1] + 1.0) if ge else None
+            w.start, w.end = _v.extend_to_fight(w.start, w.end, fight, opts.max_len, limit=float(n), win_at=wa)
+            if wa is not None and fight is not None:
+                fight = (w.start, fight[1])    # the minute kept before a lone win is protected from trimming
         w.text = story.window_text(w, words)
         if opts.trim:
-            w.keep = story.trim_dead_air(w, words)
-        score_window(w, combined, parts, words, cues)
+            w.keep = story.trim_dead_air(w, words, protect=fight)
+        score_window(w, combined, parts, words, cues, game_events=ge, motion=motion)
         windows.append(w)
 
     windows = story.merge_overlaps(windows)

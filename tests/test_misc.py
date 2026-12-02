@@ -63,7 +63,7 @@ class TestScore(unittest.TestCase):
         score_window(w, combined, {}, words, cues)
         self.assertTrue(0 <= w.score <= 10)
         self.assertGreater(w.score, 5)
-        self.assertEqual(len(w.reasons), 4)
+        self.assertEqual(len(w.reasons), 5)   # peak, crowd, payoff, setup, hook
 
 
 class TestRenderHelpers(unittest.TestCase):

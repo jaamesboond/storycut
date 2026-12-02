@@ -45,6 +45,7 @@ class Window:
     components: dict = field(default_factory=dict)
     text: str = ""
     llm: Optional[dict] = None
+    facts: dict = field(default_factory=dict)   # verified on-screen facts (vision.summarise)
 
     @property
     def duration(self) -> float:

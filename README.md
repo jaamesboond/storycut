@@ -12,7 +12,7 @@ Open-source clip finder: setup → build → payoff windows, scored 0–10 with 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square"></a>
   <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-555555?style=flat-square&logo=python&logoColor=white">
-  <img alt="tests: 50 passing" src="https://img.shields.io/badge/tests-50%20passing-555555?style=flat-square">
+  <img alt="tests: 197 passing" src="https://img.shields.io/badge/tests-197%20passing-555555?style=flat-square">
   <img alt="runs on CPU" src="https://img.shields.io/badge/runs%20on-CPU-555555?style=flat-square">
 </p>
 
@@ -73,6 +73,7 @@ cd storycut
 pip install -r requirements.txt        # faster-whisper + numpy
 # optional: pip install yt-dlp         # to pass VOD URLs directly
 # optional: pip install opencv-python-headless   # better face finding for --facecam auto
+# optional: pip install "storycut[visual]"       # OCR of HUD counters/banners for --vision auto
 ```
 
 You also need `ffmpeg` / `ffprobe` on your PATH.
@@ -164,6 +165,27 @@ python -m storycut layout stream.mp4 --start 10:00 --duration 60
   unlike its average in the clip, weighted by sharpness)
 * `short.mp4.layout.json` records what was detected (crops, face track, notes)
 * H.264 High, yuv420p, AAC, `+faststart` (uploads cleanly to YouTube/TikTok/Instagram)
+
+### Editing extras (0.4.0, all local, off by default)
+
+```bash
+python -m storycut render stream.mp4 --from-report out/candidates.json --rank 1 --facecam auto \
+  --jump-cuts --punch-in auto --highlight --keywords "IQ,FALAK" --progress bottom \
+  --hook-first --hook auto --aspect 9:16 -o short.mp4
+```
+
+| Option | What it does | Idea from |
+|---|---|---|
+| `--aspect 1:1` / `16:9` | square post (camera 560 px over gameplay, or the whole 16:9 frame over a blurred fill) or landscape (source frame as it is) | OpusClip / Powder reframe |
+| `--jump-cuts` | cuts um/uh/hmm (also Devanagari/Urdu script, and "matlab"/"yaani"/"like" only when a pause follows) and pauses over `--max-silence` s. A pause is cut **only when the audio is quiet**, so a wordless fight stays; the peak +-3 s is never cut | OpusClip filler removal, auto-editor silence cuts |
+| `--punch-in auto` | subtle zoom (12 %, max 25 %) on the gameplay at the peak and the strongest reactions; or give output seconds `--punch-in 4.5,21` | common "auto zoom" in clip editors |
+| `--highlight` | gold colour on counts (3, 1v4, ace, kills), strong reaction words and `--keywords` | OpusClip keyword highlight |
+| `--progress top\|bottom` | thin progress bar | StreamLadder / CapCut-style |
+| `--hook-first` | the strongest short reaction line near the payoff (<= 2.5 s) plays first, then the story | OpusClip hook / "flash-forward" |
+| `--hook auto` | hook caption from the screen facts or the strongest spoken line | |
+
+The output's `.layout.json` lists the pieces kept, the teaser and the zoom times.
+Jump cuts on a fast talker or a noisy game often remove little: that is on purpose.
 * **one pass, upload-ready**: `-preset superfast -crf 23 -maxrate 7M -bufsize 14M` by default
   (`--preset`, `--crf`, `--maxrate`, `--threads` to change it)
 
@@ -255,6 +277,28 @@ A 10-minute recording replayed at 4x speed through `--speed 4` with
   transcription earlier and posted the rant as a shorter 21 s story (6.4/10)
   plus 7.8 and 8.6 stories around it. On a loaded CPU, use `--transcribe all`
   with `--model tiny`, or give it more cores.
+
+### Tested (live, PUBG Mobile, 29 Nov 2026)
+
+A Pakistani PUBG Mobile streamer's YouTube live (Urdu, 720p60, boxed webcam bottom-left),
+recorded from the live stream (YouTube ingest ran at 0.89-1.07x real time) and replayed in
+real time (`--speed 1.0 --model base --language ur --vision auto --render --max-mb 50`) on the
+1.5-core VM, compared with a manual frame-by-frame check of the same 32 minutes:
+
+| Moment (manual check) | storycut |
+|---|---|
+| Kills at ~6:30 and ~6:48 | story 5.5/10 "Gets a Quick DOUBLE Kill", found 54 s after the payoff |
+| Kill at ~8:18 (knock) | used as the first piece of the recap below; alone it scored 4.9 and was dropped |
+| Chicken dinner at ~11:17 (5 kills) | story 8.6/10 "Takes the CHICKEN DINNER With 5 Kills": a 94 s recap (kill piece + final circle + winner screen), found 53 s after the payoff |
+| Match 2: one kill ~25:30, knocked and out ~27:30 | nothing (correct to skip, no story) |
+| Lobby friend list showed "Ace" (a rank tier) | became a fake "squad wipe" story; fixed since (menu screens give no events) |
+
+* The screen reader ran 55-80 s behind the picture on 1.5 cores, which is most of the delay.
+* Shorts: 1440x2560, 26 MB (37 s) and 46 MB (94 s); render 87 s and 193 s after cut
+  (stream-copy cuts took 0.8-8 s), so a finished Short arrived about 2.5-5 min after the moment.
+* Facecam: found from the webcam's borders (the streamer looks down at his phone, so the face
+  finder alone missed it in the first run and once picked the donation ticker above the cam);
+  fixed and re-rendered.
 
 ### storycut live vs PeakCut
 
@@ -385,23 +429,54 @@ Only the transcripts of the candidate windows are sent. Final score =
 0.6 x signal score + 0.4 x LLM score. If the call fails, the run continues
 with the signal scores.
 
-## Why storycut vs other clippers
+## Screen reading (`--vision`)
 
-Honest comparison, from what has actually been tested:
+Audio alone misses quiet clutches (a calm caster, a streamer holding his breath). With
+`--vision` storycut also reads the picture:
 
-| | storycut | typical auto-clippers |
-|---|---|---|
-| What it returns | a full **story window** (setup → payoff), cut at sentence ends | the peak seconds, fixed length |
-| Explains itself | 0–10 score with per-part reasons | usually a single number or none |
-| Cost / privacy | local, CPU, no account, no API key (LLM re-rank is opt-in) | many are cloud services with quotas |
-| Languages | English + romanised Hindi/Urdu reaction cues | mostly English |
-| Live streams | **yes** (`storycut live`, Twitch/YouTube/Kick, growing files) | some record live streams directly |
-| Face tracking / auto layout | **no**, crops are manual | some do |
-| Quiet moments | **misses** silent shocked moments (no audio/chat signal) | same problem for audio-based tools |
+* `motion` - a cheap picture-change curve (offline it decodes only keyframes, about 1/8 of
+  real time on one core). Busy fights score up, still desk talk scores down.
+* `auto` - motion plus local OCR (`pip install "storycut[visual]"`, RapidOCR on ONNX, CPU):
+  the HUD kill counter ("Eliminations 3"), the alive counter ("55 Remaining"), and banners
+  such as WINNER WINNER CHICKEN DINNER, VICTORY, ELIMINATED, KNOCKED, SQUAD WIPED. Counters are
+  debounced (read twice in a row, +1..4 steps only) so a misread never becomes a kill.
 
-On our one real test, the #1 window matched what a human editor had already cut
-by hand. That is one stream, not a benchmark. If you run storycut next to
-another tool on the same VOD, please share the results in an issue.
+What the screen says is used for three things: (1) a kill or win the reader finds opens a
+story even with no shout; (2) the window is widened so the whole fight is inside it, and a
+condensed story never stitches in an older, different fight; (3) titles carry kill counts
+and "chicken dinner" only when the HUD showed them.
+
+```bash
+storycut find match.ts --vision auto --out out/          # offline
+storycut live https://www.youtube.com/@channel/live --vision auto --render   # live (default auto)
+```
+
+## Search and export
+
+```bash
+storycut search out/ "clip that"        # every time it was said (end with * for a prefix)
+storycut export out/ --name "IQ" --game "PUBG Mobile"
+#   out/timeline.edl     CMX3600 EDL for Premiere / Resolve / Final Cut
+#   out/timeline.fcpxml  FCPXML 1.9 for Final Cut Pro / DaVinci Resolve
+#   out/timeline.xml     FCP7 XML for Premiere Pro (File > Import)
+#   out/chapters.txt     YouTube chapters for the full VOD
+#   out/posts.json       title, description, 3 hashtags, 10-15 search tags per clip,
+#                        plus title_variants and hook_variants to A/B test
+# --media /full/path/stream.mp4 --width 1920 --height 1080 so the editor finds the file
+```
+
+The XML files are checked for structure by the tests; we have not yet opened them in every
+editor, so tell us if one refuses them.
+
+Saying "clip that" / "clip it" on stream is a strong cue, like Twitch's voice clipping.
+
+## How storycut compares
+
+See [docs/COMPARISON.md](docs/COMPARISON.md) for a sourced feature table against OpusClip,
+Eklipse, StreamLadder, Klap, Powder, Medal, Twitch Auto Clips, auto-editor and ClipsAI,
+including where the paid tools are stronger. In short: storycut is free, local, works while
+the stream is live, reads the HUD for quiet clutches, keeps the whole fight in one story,
+sizes files for upload, and never posts anything by itself.
 
 ## Tested on
 
@@ -424,6 +499,28 @@ audible 1 kHz tone (measured about -29 dB in the 1 kHz band vs -61 dB
 elsewhere), rendering took ~40 s on the same VM in 0.2. In 0.3 a 16 s window
 (1080p60 source, facecam + gameplay, captions, watermark) renders in ~28 s.
 
+### Ground truth: PMGC Gauntlet Day 2 broadcast (offline, `--vision auto`)
+
+Our own 5.3-hour recording of a PUBG Mobile Global Championship day (English broadcast, three
+files), scanned in 45-minute chunks, top 5 stories per chunk, `--model base`, on 1.5 cores.
+Targets were checked by hand frame by frame beforehand.
+
+| Target | Result |
+|---|---|
+| M1 chicken dinner (AKG) | found, #1 10.0/10, whole final fight + win |
+| M2 chicken dinner (SP) | found, #1 10.0/10, but starts ~35 s into the final fight |
+| M3 chicken dinner (4Thrives) | found, #1 9.9/10, whole |
+| M4 chicken dinner (SP) | found, #3 7.8/10, whole |
+| M4 1v3 clutch (NARUTO vs Aurora) | **missed** (not in the chunk's top 5) |
+| M5 chicken dinner (SOUL) | **missed**: storycut found the "WWCD highlights" replay ~50 s later, not the live fight |
+| M6 chicken dinner (HC) | **missed (near)**: story 2:19-3:18 starts 1 s after the final fight, on the WWCD graphic |
+| bonus: Joker alone vs 4 (near miss) | found, #3 9.4/10, whole |
+
+Before this release (audio only) the same day gave 4 of 6 chicken dinners and no clutch. On a
+broadcast the in-game win banner often never shows (the camera is on another player); the
+"<TEAM> WWCD HIGHLIGHTS" graphic comes 40-60 s later, so storycut keeps the minute before it.
+Speed: about 0.6x real time (a 45-minute chunk in 21-31 minutes) with OCR on 1.5 cores.
+
 ## Tests
 
 ```bash
@@ -444,8 +541,10 @@ welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md)
 
 * Transcription is the slow part on CPU: roughly real-time / 2-4x with the
   `small` model on a small VM. Use `--duration` chunks or `--model base` for speed.
-* Signals are audio + chat + text. A silent visual moment (no reaction, no chat)
-  will be missed.
+* Without `--vision` signals are audio + chat + text, and a silent visual moment will be
+  missed. With `--vision auto` storycut reads on-screen text only (counters, banners); it
+  does not know game-specific icons, and OCR on a small CPU runs behind the live edge
+  (late kills still open a story, but that story is ready later).
 * Keyword cues are tuned for English and romanised Hindi/Urdu; other languages
   rely on loudness and chat only.
 * `--facecam auto` needs a webcam overlay with a visible face; it was tested on one
@@ -457,6 +556,9 @@ welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md)
   or chat bump) can be missed; reconnects can leave a gap of a few seconds in
   the recording; Twitch chat needs outbound IRC (port 6667); YouTube/Kick chat
   is not read live yet.
+* Jump cuts and `--hook-first` change the timeline; captions, beeps and face tracking follow
+  it, but check the result before posting. Punch-in zooms the centre of the gameplay; it does
+  not follow the action.
 * Respect creators: only clip streams whose owners allow it, and credit them.
 
 ## Author

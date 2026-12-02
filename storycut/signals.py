@@ -23,6 +23,8 @@ CUE_PHRASES: Dict[str, float] = {
     "no way": 2.5, "what the": 2.0, "oh my god": 2.5, "oh my gosh": 2.0, "omg": 2.0,
     "are you serious": 2.0, "are you kidding": 2.0, "bro what": 2.0, "what just happened": 3.0,
     "i can't believe": 2.5, "yo": 0.8, "bro": 0.6, "wait": 0.8, "hold on": 1.0,
+    # spoken clip commands (Twitch "clip that", Eklipse/Medal voice clipping)
+    "clip that": 4.0, "clip it": 4.0, "clip this": 4.0, "clip karo": 4.0,
     "let's go": 2.5, "lets go": 2.5, "clutch": 2.0, "insane": 1.5, "crazy": 1.2,
     "nah": 1.0, "noo": 2.0, "nooo": 2.5, "no no no": 2.5, "why": 0.7, "help": 1.2,
     "run": 0.8, "jump": 0.8, "he's dead": 2.0, "i'm dead": 1.5, "wasted": 1.5,
@@ -37,12 +39,17 @@ CUE_PHRASES: Dict[str, float] = {
     "bach gaya": 2.0, "bach gaye": 2.0, "chalo": 0.6, "bas": 0.5, "nahi": 0.8,
     "nahi nahi": 2.0, "ruko": 1.0, "bhago": 1.5, "allah": 1.0, "ya allah": 2.0,
     "haan": 0.3, "sach mein": 1.5, "pagal": 1.2, "khatam": 1.2,
+    # the same in Devanagari (whisper language=hi) and Urdu script (language=ur)
+    "अरे": 1.2, "यार": 0.6, "भाई": 0.6, "क्या हुआ": 1.5, "क्या बात है": 2.0, "मर गया": 2.0,
+    "बच गया": 2.0, "नहीं नहीं": 2.0, "भागो": 1.5, "अल्लाह": 1.0, "या अल्लाह": 2.0, "पागल": 1.2, "खत्म": 1.2,
+    "ارے": 1.2, "یار": 0.6, "بھائی": 0.6, "کیا ہوا": 1.5, "کیا بات ہے": 2.0, "مر گیا": 2.0, "بچ گیا": 2.0,
+    "نہیں نہیں": 2.0, "بھاگو": 1.5, "اللہ": 1.0, "یا اللہ": 2.0, "پاگل": 1.2, "ختم": 1.2,
 }
 
 # Profanity is a strong excitement cue in streams (and is also what the render
 # helper beeps). Kept short and generic on purpose.
 PROFANITY: List[str] = [
-    "fuck", "fucking", "fucked", "motherfucker", "motherfuck", "shit", "bitch", "bastard", "damn",
+    "fuck", "fucking", "fucked", "motherfucker", "motherfuck", "shit", "bitch", "bastard", "damn", "dammit", "goddamn", "goddammit",
     "asshole", "dick", "nigga", "wtf",
     "bc", "mc", "bsdk", "bhenchod", "behenchod", "madarchod",
 ]
@@ -62,7 +69,10 @@ PROFANITY_EXACT: List[str] = [
 ]
 
 LAUGH_RE = re.compile(r"^(ha){2,}h?$|^(he){2,}$|^l+o+l+$|^lmao+$")
-_PUNCT_RE = re.compile(r"[^\w\s']+", re.UNICODE)
+# keep letters, digits, apostrophes AND combining marks (U+0300-036F, Devanagari/Urdu vowel
+# signs U+0900-097F, U+0610-061A, U+064B-065F, U+0670, U+06D6-06ED): without them "भाई" split into "भ ई"
+_PUNCT_RE = re.compile(r"[^\w\s'\u0300-\u036f\u0900-\u097f\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]+",
+                       re.UNICODE)
 
 
 def normalize(text: str) -> str:
@@ -188,7 +198,10 @@ def speech_curve(words: Sequence[Word], duration_s: int) -> np.ndarray:
     return c
 
 
-DEFAULT_WEIGHTS = {"loud": 1.0, "onset": 0.5, "cues": 1.0, "chat": 1.2, "scene": 0.3, "speech": 0.3}
+DEFAULT_WEIGHTS = {"loud": 1.0, "onset": 0.5, "cues": 1.0, "chat": 1.2, "scene": 0.3, "speech": 0.3,
+                   # screen reading (vision.py): HUD kill/alive steps and banners are the most
+                   # reliable fight signal; raw motion is a weak hint (menus can move too)
+                   "game": 1.5, "motion": 0.4}
 
 
 def combine(curves: Dict[str, Optional[Sequence[float]]], weights: Optional[Dict[str, float]] = None,

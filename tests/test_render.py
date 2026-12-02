@@ -8,7 +8,7 @@ class EncodeArgsTest(unittest.TestCase):
         a = encode_args()
         s = " ".join(a)
         for part in ("-c:v libx264", "-profile:v high", "-pix_fmt yuv420p", "-preset superfast", "-crf 23",
-                     "-maxrate 7M", "-bufsize 14M", "-c:a aac", "-movflags +faststart"):
+                     "-maxrate 7M", "-bufsize 10.5M", "-c:a aac", "-movflags +faststart"):
             self.assertIn(part, s)
         self.assertNotIn("-threads", a)
 

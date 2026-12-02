@@ -37,6 +37,7 @@ import shutil
 import signal as _signal
 import socket
 import subprocess
+import queue
 import threading
 import time
 from dataclasses import dataclass, field, asdict
@@ -89,6 +90,20 @@ class LiveOptions:
     speed: float = 1.0                # replay speed for local files (testing)
     wait_live: float = 0.0            # if the channel is offline, keep checking this many minutes
     max_minutes: float = 0.0          # stop after this much stream time (0 = until it ends)
+    name: Optional[str] = None        # streamer name for titles (auto from yt-dlp for URLs)
+    game: Optional[str] = None        # game name for titles (auto from the stream title when it can)
+    condense: bool = True             # long stories: keep the plan minutes back, condensed to <= max_len
+    lookback: float = 600.0           # how far back a long story's plan line may be (s)
+    stall: float = 0.0                # recorder: no new piece for this long = stream stalled (0 = auto)
+    live_check: float = 120.0         # recorder: ask yt-dlp if the stream is still live every N s
+    nice: int = 10                    # cut/render worker niceness (analysis keeps priority)
+    backfill: bool = True             # transcribe any skipped chunk once analysis has caught up
+    vision: str = "auto"              # read the screen: auto (motion always, OCR if installed) | motion | off
+    max_mb: float = 50.0              # hard size budget per Short (manual uploads cap at ~50 MB)
+    fill: str = "blur"                # no-facecam layout: blur | crop | bars
+    render_lock: Optional[str] = None # flock this file around every render (share with other jobs)
+    recap: bool = True                # a chicken dinner story also shows the match's earlier kills
+    from_edge: float = -1.0           # --follow: start this many s before the file's end (-1 = from the start)
     log: bool = True
     on_event: Optional[Callable[[dict], None]] = None
 
@@ -140,9 +155,30 @@ def categorise(labels) -> str:
     return best
 
 
-def story_title(w: Window, words: List[Word], cues: List[tuple], offset: float = 0.0) -> dict:
-    """A human-readable label built from what was actually said: the strongest
-    reaction phrase at the peak plus the line that set it up. No AI needed."""
+TITLE_VERB = {"funny": "LOSES IT", "clutch": "PULLS IT OFF", "shock": "CAN'T BELIEVE IT", "scary": "GETS SCARED",
+              "sad": "BREAKS DOWN", "fail": "GETS DESTROYED", "moment": "WENT CRAZY"}
+TITLE_EMOJI = {"funny": "\U0001F602", "clutch": "\U0001F525", "shock": "\U0001F631", "scary": "\U0001F480",
+               "sad": "\U0001F622", "fail": "\U0001F480", "moment": "\U0001F525"}
+_TOPIC_RE = re.compile(r"\b(heist|bank|gang|cops|police|train|jet|plane|helicopter|boss|mission|chase|car|"
+                       r"bugatti|tower|race|prison|zombie|ending|final|boat|robbery|escape)\b", re.I)
+
+
+def _clean_quote(text: str, n: int = 34) -> str:
+    q = re.sub(r"[\"“”]", "", re.sub(r"\s+", " ", text or "")).strip(" ,.-")
+    from .signals import is_profane
+    q = " ".join(("*" * len(x)) if is_profane(re.sub(r"[^a-z']", "", x.lower())) else x for x in q.split())
+    if len(q) <= n:
+        return q
+    return q[:n].rsplit(" ", 1)[0]
+
+
+def story_title(w: Window, words: List[Word], cues: List[tuple], offset: float = 0.0,
+                name: Optional[str] = None, game: Optional[str] = None, facts: Optional[dict] = None,
+                used: Optional[List[str]] = None) -> dict:
+    """A clean, postable title built from what was actually said, no AI needed:
+    NAME + CAPS verb for the kind of moment + what it was about (heist, gang, cops...) or the
+    shout, plus one emoji. Max 70 characters, no hashtags, swears masked.
+    The old debug label ('"NO WAY" after: <setup line>') stays in 'label'."""
     near = [e for e in cues if w.peak.t - 6 <= e[0] <= w.peak.t + 12]
     after = [e for e in cues if w.peak.t - 6 <= e[0] <= w.end]
     labels = [e[2] for e in after]
@@ -159,14 +195,100 @@ def story_title(w: Window, words: List[Word], cues: List[tuple], offset: float =
             setup_line = s.text
             break
     if shout and setup_line:
-        title = f'"{shout.upper()}" after: {short_title(setup_line, 48)}'
+        label = f'"{shout.upper()}" after: {short_title(setup_line, 48)}'
     elif shout:
-        title = f'"{shout.upper()}" ({cat})'
+        label = f'"{shout.upper()}" ({cat})'
     elif setup_line:
-        title = short_title(setup_line, 60)
+        label = short_title(setup_line, 60)
     else:
-        title = f"{cat.capitalize()} at {report.fmt_hms(w.peak.t + offset)}"
-    return {"title": title, "category": cat, "shout": shout, "setup_line": setup_line}
+        label = f"{cat.capitalize()} at {report.fmt_hms(w.peak.t + offset)}"
+    # what the story is about: the most-said topic word in the whole window
+    alltext = " ".join(x.text for x in words if w.start <= x.start <= w.end)
+    topics: Dict[str, int] = {}
+    for m in _TOPIC_RE.finditer(alltext):
+        k = m.group(1).lower()
+        topics[k] = topics.get(k, 0) + 1
+    order = re.sub(r"^\\b\(|\)\\b$", "", _TOPIC_RE.pattern).split("|")
+    pri = lambda k: (topics[k], -(order.index(k) if k in order else 99))
+    topic = max(topics, key=pri) if topics else ""
+    who = (name or "").strip()
+    if not who and not shout and not setup_line and not topic:
+        title = f"Moment at {report.fmt_hms(w.peak.t + offset)}"
+    else:
+        verb = TITLE_VERB.get(cat, "WENT CRAZY")
+        subj = who or "Streamer"
+        if topic:
+            about = {"heist": "the Heist", "bank": "the Bank Job", "gang": "the Gang", "cops": "the Cops",
+                     "police": "the Cops", "ending": "the Ending", "final": "the Final"}.get(topic, f"the {topic}")
+            prep = "at" if topic in ("tower", "bank", "prison") else "during"
+            title = f"{subj} {verb} {prep} {about}"
+            if shout and shout not in ("laugh", "swear") and len(title) + len(shout) + 3 <= 60:
+                title += f' "{_clean_quote(shout.upper(), 20)}"'
+        elif shout and shout not in ("laugh", "swear"):
+            title = f'{subj} {verb} "{_clean_quote(shout.upper(), 24)}"'
+        else:
+            q = _clean_quote(setup_line)
+            latin = sum(c.isascii() for c in q) / max(1, len(q))
+            # titles are English: a quote in another script (or nothing left after cleaning)
+            # must not leave "WENT CRAZY:  in" behind (29 Nov TMG test)
+            title = f"{subj} {verb}: {q}" if q and latin >= 0.8 and len(q.split()) >= 3 else f"{subj} {verb}"
+        if game and game.lower() not in title.lower() and len(title) + len(game) + 4 <= 66:
+            title += f" in {game}"
+        title = title[:66].rstrip(" :,") + " " + TITLE_EMOJI.get(cat, "")
+        title = title.strip()
+    # verified on-screen facts beat transcript guesses: counts only when the HUD showed them
+    f = facts or {}
+    who = (name or "").strip() or "Streamer"
+    fact_title = None
+    if f.get("win") and max(f.get("kills_total") or 0, f.get("kills", 0)) >= 2:
+        # the HUD's own number at the end of the match ("Eliminations 5"), not just the steps seen
+        fact_title = f"{who} Takes the CHICKEN DINNER With {max(f.get('kills_total') or 0, f['kills'])} Kills"
+    elif f.get("win"):
+        fact_title = f"{who} WINS IT in the Final Circle"
+    elif f.get("kills", 0) >= 3:
+        fact_title = f"{who} Drops {f['kills']} Kills in One Fight"
+    elif f.get("wipe"):
+        fact_title = f"{who} WIPES the Whole Squad"
+    elif f.get("kills", 0) == 2:
+        fact_title = f"{who} Gets a Quick DOUBLE Kill"
+    if fact_title:
+        cat = "clutch" if f.get("win") or f.get("kills", 0) >= 2 or f.get("wipe") else cat
+        if game and game.lower() not in fact_title.lower() and len(fact_title) + len(game) + 4 <= 66:
+            fact_title += f" in {game}"
+        title = fact_title[:66] + " " + TITLE_EMOJI.get(cat, "")
+    title = unique_title(title.strip(), used or [], setup_line=setup_line, shout=shout, when=w.peak.t + offset)
+    return {"title": title, "label": label, "category": cat, "shout": shout, "setup_line": setup_line,
+            "topic": topic, "facts": f}
+
+
+def _title_key(t: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", (t or "").lower()).strip()
+
+
+def unique_title(title: str, used: List[str], setup_line: str = "", shout: str = "", when: float = 0.0) -> str:
+    """Never post the same title twice in one stream (the 27 Nov test had one title 6x).
+    First try the setup line as the hook, then a different angle word, then the stream time."""
+    keys = {_title_key(u) for u in used}
+    # also refuse near-duplicates: same words except the quote
+    stems = {_title_key(re.sub(r'"[^"]*"', "", u)) for u in used}
+    def ok(t):
+        return _title_key(t) not in keys and _title_key(re.sub(r'"[^"]*"', "", t)) not in stems
+    if ok(title):
+        return title
+    emoji = title[-1] if title and ord(title[-1]) > 0x2000 else ""
+    base = title[:-1].strip() if emoji else title
+    base_noq = re.sub(r'\s*"[^"]*"', "", base).strip(" :")
+    alts = []
+    if setup_line:
+        alts.append(f"{base_noq.split(':')[0]}: {_clean_quote(setup_line, 30)}")
+    for tag in ("AGAIN", "One More Time", "Round 2", "Not Again", "Back at It"):
+        alts.append(f"{base_noq} {tag}")
+    alts.append(f"{base_noq} ({report.fmt_hms(when)})")
+    for a in alts:
+        cand = (a[:66].rstrip(" :,") + (" " + emoji if emoji else "")).strip()
+        if ok(cand):
+            return cand
+    return f"{base_noq[:50]} #{len(used) + 1} {emoji}".strip()
 
 
 def story_phases(w: Window, combined: np.ndarray, level: float = 0.2) -> dict:
@@ -219,11 +341,15 @@ class NotLive(Exception):
     pass
 
 
-def resolve_stream(url: str) -> dict:
+def resolve_stream(url: str, check_live: bool = True) -> dict:
     """Ask yt-dlp for the live stream's media URLs. Raises NotLive when offline."""
     exe = find_ytdlp()
     if not exe:
         raise RuntimeError("yt-dlp not found (pip install yt-dlp)")
+    st = live_status(url) if check_live else None
+    if st in ("was_live", "post_live", "not_live"):
+        # after a drop yt-dlp would happily hand back the VOD: that is not the live stream any more
+        raise NotLive(f"stream status is {st}")
     r = subprocess.run([exe, "-f", "best/bestvideo+bestaudio", "-g", "--no-playlist", "--no-warnings", url],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
     urls = [x for x in r.stdout.splitlines() if x.startswith("http")]
@@ -233,6 +359,55 @@ def resolve_stream(url: str) -> dict:
             raise NotLive(err[-200:])
         raise RuntimeError(err[-300:] or "yt-dlp could not resolve the stream")
     return {"urls": urls[:2]}
+
+
+def live_status(url: str, timeout: float = 60.0) -> Optional[str]:
+    """yt-dlp's live_status for a URL: is_live / was_live / post_live / not_live / is_upcoming.
+    None when it cannot tell (network, bot check)."""
+    exe = find_ytdlp()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "--skip-download", "--no-playlist", "--no-warnings", "--print", "%(live_status)s", url],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    out = (r.stdout or "").strip().splitlines()
+    if out and out[-1] in ("is_live", "was_live", "post_live", "not_live", "is_upcoming"):
+        return out[-1]
+    err = r.stderr or ""
+    if re.search(r"not (currently )?live|offline|is not live|has ended|will begin", err, re.I):
+        return "not_live"
+    return None
+
+
+def stream_info(url: str, timeout: float = 60.0) -> dict:
+    """Channel name and stream title (for clean titles). Empty dict when unknown."""
+    exe = find_ytdlp()
+    if not exe:
+        return {}
+    try:
+        r = subprocess.run([exe, "--skip-download", "--no-playlist", "--no-warnings", "--print",
+                            "%(channel)s\t%(title)s", url], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return {}
+    line = (r.stdout or "").strip().splitlines()
+    if not line or "\t" not in line[-1]:
+        return {}
+    ch, ti = line[-1].split("\t", 1)
+    return {"channel": None if ch in ("NA", "") else ch, "title": ti}
+
+
+GAMES = ["GTA 6", "GTA VI", "GTA 5", "Fortnite", "Valorant", "Warzone", "Call of Duty", "PUBG", "BGMI", "Minecraft",
+         "Tekken 8", "Apex", "Rainbow Six", "Elden Ring", "Roblox", "Counter-Strike", "CS2"]
+
+
+def game_from_title(title: str) -> Optional[str]:
+    for g in GAMES:
+        if re.search(r"\b" + re.escape(g).replace(r"\ ", r"\s*") + r"\b", title or "", re.I):
+            return "GTA 6" if g.upper() in ("GTA VI", "GTA 6") else g
+    return None
 
 
 class Recorder(threading.Thread):
@@ -245,7 +420,10 @@ class Recorder(threading.Thread):
         self.proc: Optional[subprocess.Popen] = None
         self.stop_ev = threading.Event()
         self.finished = False               # source ended for good
+        self.ended: Optional[str] = None    # why the stream ended (clean end)
         self.error: Optional[str] = None
+        self.popen = subprocess.Popen       # replaceable in tests
+        self.status_fn = live_status
 
     def _cmd(self, part: int) -> List[str]:
         d = self.s.seg_dir
@@ -261,7 +439,7 @@ class Recorder(threading.Thread):
             maps = ["-map", "0:v:0?", "-map", f"{len(info['urls']) - 1}:a:0?"]
         else:
             inp = []
-            if self.o.speed and self.o.speed > 0:
+            if self.o.speed and self.o.speed > 0:  # (replays)
                 inp += ["-readrate", f"{self.o.speed:g}"]
             if self.start_offset > 0:
                 inp += ["-ss", f"{self.start_offset:.3f}"]
@@ -271,13 +449,73 @@ class Recorder(threading.Thread):
                                     "-reset_timestamps", "1", "-segment_format", "mpegts",
                                     "-segment_list", lst, "-segment_list_type", "csv", out]
 
+    def _newest_piece_mtime(self, part: int) -> Optional[float]:
+        d = self.s.seg_dir
+        best = None
+        try:
+            for n in os.listdir(d):
+                if n.startswith(f"p{part:03d}_") and n.endswith(".ts"):
+                    m = os.path.getmtime(os.path.join(d, n))
+                    best = m if best is None or m > best else best
+        except OSError:
+            return None
+        return best
+
+    def _watch(self, part: int):
+        """Wait for ffmpeg; kill it when the stream stalls (no piece grows for `stall` s) or
+        when yt-dlp says the stream is over. Returns 'exit' | 'stall' | 'ended'."""
+        stall = self.o.stall or max(60.0, 8 * self.o.segment)
+        started = time.time()
+        last_check = time.time()
+        live = is_url(self.source)
+        while True:
+            try:
+                self.proc.wait(timeout=2.0)
+                return "exit"
+            except subprocess.TimeoutExpired:
+                pass
+            if self.stop_ev.is_set():
+                return "exit"
+            m = self._newest_piece_mtime(part)
+            ref = m if m is not None else started
+            if time.time() - ref > stall:
+                self._kill()
+                return "stall"
+            if live and self.o.live_check and time.time() - last_check >= self.o.live_check:
+                last_check = time.time()
+                st = self.status_fn(self.source)
+                if st in ("was_live", "post_live", "not_live"):
+                    self._kill()
+                    return "ended"
+
+    def _kill(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.send_signal(_signal.SIGINT)
+                self.proc.wait(10)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+
+    def _end(self, why: str):
+        """The stream is over: not an error when we recorded something."""
+        self.finished = True
+        self.ended = why
+        self.s.event("ended", detail=why)
+
     def run(self):
         waited = 0.0
+        recorded = False
         while not self.stop_ev.is_set():
             part = self.s.next_part()
             try:
                 cmd = self._cmd(part)
             except NotLive as e:
+                if recorded:
+                    self._end(f"stream is over ({str(e)[:120]})")
+                    return
                 if waited >= self.o.wait_live * 60:
                     self.error = "channel is not live"
                     self.s.event("offline", detail=str(e)[:200])
@@ -292,24 +530,37 @@ class Recorder(threading.Thread):
                 self.stop_ev.wait(30)
                 waited += 30
                 if waited > max(600, self.o.wait_live * 60):
-                    self.error = str(e)[:300]
-                    self.finished = True
+                    if recorded:
+                        self._end(f"stream could not be reached again ({str(e)[:120]})")
+                    else:
+                        self.error = str(e)[:300]
+                        self.finished = True
                     return
                 continue
             self.s.event("recording", part=part)
             with open(os.path.join(self.s.dir, "ffmpeg.log"), "ab") as log:
-                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
-                self.proc.wait()
+                self.proc = self.popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+                how = self._watch(part)
             rc = self.proc.returncode
+            if self._newest_piece_mtime(part) is not None:
+                recorded = True
+                waited = 0.0
             if self.stop_ev.is_set():
                 return
             if not is_url(self.source):
+                if how == "stall":
+                    self._end("input stopped producing data")
+                    return
                 self.finished = True
                 if rc not in (0, None, 255):
                     self.error = f"ffmpeg exited with {rc}"
                 return
-            # live stream dropped (ad break, network, end of stream): try again
-            self.s.event("dropped", part=part, detail=f"ffmpeg exited with {rc}; reconnecting")
+            if how == "ended":
+                self._end("yt-dlp reports the stream has ended")
+                return
+            # live stream dropped (ad break, network, end of stream, stall): resolve again;
+            # resolve_stream raises NotLive once the stream is over
+            self.s.event("dropped", part=part, detail=f"ffmpeg {'stalled' if how == 'stall' else f'exited with {rc}'}; reconnecting")
             self.stop_ev.wait(5)
 
     def stop(self):
@@ -465,6 +716,223 @@ def missing(iv: List[List[float]], a: float, b: float) -> List[List[float]]:
 # the session
 # ---------------------------------------------------------------------------
 
+class CutWorker(threading.Thread):
+    """Cuts and renders found stories on its own thread, one at a time, so the analysis loop
+    never waits for ffmpeg (the 27 Nov live test lost 6 minutes of transcript to that)."""
+
+    def __init__(self, session: "LiveSession"):
+        super().__init__(daemon=True)
+        self.s = session
+        self.q: "queue.Queue[Optional[int]]" = queue.Queue()
+        self.busy: Optional[int] = None
+        self.renderer: Optional["RenderWorker"] = None
+
+    def submit(self, rank: int):
+        self.q.put(rank)
+
+    def run(self):
+        # cuts are seconds (stream copy) and always go first; renders run on a second thread
+        # so a 7-minute render never delays the next story's clip
+        if self.s.o.render and self.renderer is None:
+            self.renderer = RenderWorker(self.s)
+            self.renderer.start()
+        while True:
+            rank = self.q.get()
+            if rank is None:
+                self.q.task_done()
+                if self.renderer is not None:
+                    self.renderer.drain()
+                return
+            self.busy = rank
+            try:
+                self.s.cut(rank, render=False)
+                if self.renderer is not None:
+                    self.renderer.submit(rank)
+            except Exception as e:
+                self.s.event("error", detail=f"cut #{rank} failed: {e}")
+            finally:
+                self.busy = None
+                self.s.save_state()
+                self.q.task_done()
+
+    def drain(self, timeout: Optional[float] = None):
+        """Finish everything queued, then stop."""
+        self.q.put(None)
+        self.join(timeout)
+
+
+class RenderWorker(threading.Thread):
+    """Renders cut clips one at a time, best story first when several wait (a backlog must
+    not starve the strongest moment), each under the shared render lock."""
+
+    def __init__(self, session: "LiveSession"):
+        super().__init__(daemon=True)
+        self.s = session
+        self.waiting: List[int] = []
+        self.cv = threading.Condition()
+        self.closed = False
+        self.busy: Optional[int] = None
+
+    def submit(self, rank: int):
+        with self.cv:
+            self.waiting.append(rank)
+            self.cv.notify()
+
+    def _next(self) -> Optional[int]:
+        with self.cv:
+            while not self.waiting and not self.closed:
+                self.cv.wait(5.0)
+            if not self.waiting:
+                return None
+            def sc(r):
+                c = next((x for x in self.s.emitted if x["rank"] == r), {})
+                return -(c.get("score") or 0.0), r
+            self.waiting.sort(key=sc)
+            return self.waiting.pop(0)
+
+    def run(self):
+        while True:
+            rank = self._next()
+            if rank is None:
+                return
+            self.busy = rank
+            try:
+                with render_lock(self.s.o.render_lock, self.s.event, rank):
+                    self.s.render_clip(rank)
+            except Exception as e:
+                self.s.event("error", detail=f"render #{rank} failed: {e}")
+            finally:
+                self.busy = None
+                self.s.save_state()
+
+    def drain(self, timeout: Optional[float] = None):
+        with self.cv:
+            self.closed = True
+            self.cv.notify()
+        self.join(timeout)
+
+
+def other_encoders(own_pid: Optional[int] = None) -> List[str]:
+    """x264 ffmpeg processes on this machine that are not ours (another render job)."""
+    try:
+        out = subprocess.run(["pgrep", "-a", "-x", "ffmpeg"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    mine = set()
+    try:
+        out_c = subprocess.run(["pgrep", "-P", str(own_pid or os.getpid())], capture_output=True, text=True,
+                               timeout=10).stdout
+        mine = {int(x) for x in out_c.split()}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    busy = []
+    for line in out.splitlines():
+        pid = int(line.split()[0]) if line.split() and line.split()[0].isdigit() else -1
+        if "libx264" in line and pid not in mine:
+            busy.append(line)
+    return busy
+
+
+class render_lock:
+    """Be a good neighbour on a shared machine before every render:
+      * wait while any other x264 ffmpeg is encoding (another job's render);
+      * then take an exclusive flock on `path` and write our PID into it (cleared after).
+    No path = no waiting at all (a laptop running only storycut)."""
+
+    def __init__(self, path: Optional[str], log=None, rank=None, poll: float = 15.0):
+        self.path, self.log, self.rank, self.f, self.poll = path, log, rank, None, poll
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        import fcntl
+        said = False
+        while other_encoders():
+            if self.log and not said:
+                self.log("waiting", rank=self.rank, detail="another render is running on this machine, waiting")
+                said = True
+            time.sleep(self.poll)
+        self.f = open(self.path, "a+")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if self.log:
+                self.log("waiting", rank=self.rank, detail=f"render lock {self.path} is busy, waiting")
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        self.f.seek(0)
+        self.f.truncate()
+        self.f.write(f"{os.getpid()} storycut render #{self.rank}\n")
+        self.f.flush()
+        return self
+
+    def __exit__(self, *a):
+        if self.f:
+            import fcntl
+            try:
+                self.f.seek(0)
+                self.f.truncate()
+            except OSError:
+                pass
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+        return False
+
+
+class VisionWorker(threading.Thread):
+    """Reads the screen of the recorded stream a few seconds behind the live edge (motion every
+    second, OCR of HUD counters / banners when rapidocr is installed). Runs on its own thread
+    at low priority so it never holds up the audio analysis."""
+
+    def __init__(self, session: "LiveSession", chunk: float = 20.0):
+        super().__init__(daemon=True)
+        from . import vision
+        self.s = session
+        self.v = vision.Scanner(ocr=session.o.vision == "auto", fps=1.0, nice=19)
+        self.chunk = chunk
+        self.done_to = 0.0          # stream seconds scanned
+        self.errors = 0
+
+    @property
+    def events(self):
+        return self.v.events
+
+    def _piece_at(self, t: float):
+        with self.s.lock:
+            for p in self.s.pieces:
+                if p["tl"] <= t < p["tl"] + p["dur"] and not p.get("deleted"):
+                    return dict(p)
+        return None
+
+    def run(self):
+        while not self.s.stop_ev.is_set():
+            edge = self.s.tl_end - 2.0
+            if edge - self.done_to < (self.chunk if not self.s.finished_ingest else 1.0):
+                if self.s.finished_ingest:
+                    return
+                self.s.stop_ev.wait(2.0)
+                continue
+            p = self._piece_at(self.done_to)
+            if p is None:
+                with self.s.lock:
+                    nxt = [x["tl"] for x in self.s.pieces if x["tl"] > self.done_to and not x.get("deleted")]
+                if not nxt:
+                    self.s.stop_ev.wait(2.0)
+                    continue
+                self.done_to = min(nxt)
+                continue
+            a = self.done_to
+            b = min(edge, a + self.chunk, p["tl"] + p["dur"])
+            off = p["src_off"] - p["tl"]          # source time = stream time + off
+            try:
+                for e in self.v.scan(p["src"], a + off, b + off, shift=off):
+                    self.s.event("screen", detail=f"{e[2]} '{e[3]}' at {report.fmt_hms(e[0])}")
+            except Exception as e:      # a damaged chunk must not stop the screen reading
+                self.errors += 1
+                if self.errors <= 3:
+                    self.s.event("error", detail=f"screen read {report.fmt_hms(a)}: {e}")
+            self.done_to = b
+
+
 class LiveSession:
     def __init__(self, source: str, opts: LiveOptions):
         self.source, self.o = source, opts
@@ -475,6 +943,7 @@ class LiveSession:
         self.pieces: List[dict] = []        # {file, src, src_off, tl, dur, part}
         self.seen_files = set()
         self.tl_end = 0.0                   # stream seconds decoded so far
+        self.follow_base: Optional[float] = None   # --follow --from-edge: file second of stream time 0
         self.loud: List[float] = []
         self.onset: List[float] = []
         self.audio = np.zeros(0, dtype=np.float32)   # rolling audio buffer
@@ -495,7 +964,15 @@ class LiveSession:
         self.transcriber = Transcriber(opts.model, opts.language, opts.threads)
         self.mode = "all" if opts.transcribe == "all" else ("gated" if opts.transcribe == "gated" else "auto")
         self.stop_ev = threading.Event()
+        self.worker: Optional[CutWorker] = None
+        self.wall: List[List[float]] = []    # [stream time, wall clock] when that second arrived
+        self.lost: List[List[float]] = []    # stretches that could not be transcribed any more
+        self.backfilled = 0.0
+        self.vision: Optional[VisionWorker] = None
+        self.finished_ingest = False
+        self.used_titles: List[str] = []
         self._load_state()
+        self.used_titles = [c.get("title", "") for c in self.emitted]
 
     # ---- persistence -----------------------------------------------------
     @property
@@ -509,12 +986,15 @@ class LiveSession:
         self.pieces = st.get("pieces", [])
         self.seen_files = {p["file"] for p in self.pieces if p.get("file")}
         self.tl_end = st.get("tl_end", 0.0)
+        self.follow_base = st.get("follow_base")
         self.scanned_to = self.tl_end
         self.loud, self.onset = st.get("loud", []), st.get("onset", [])
         self.done_iv = st.get("done_iv", [])
         self.part = st.get("part", -1)
         self.emitted = st.get("emitted", [])
         self.dropped = st.get("dropped", [])
+        self.wall = st.get("wall", [])
+        self.lost = st.get("lost", [])
         wj = _load_json(os.path.join(self.dir, "words.json")) or {}
         self.words = [Word(**w) for w in wj.get("words", [])]
         self.audio_t0 = self.tl_end
@@ -524,8 +1004,10 @@ class LiveSession:
     def save_state(self):
         with self.lock:
             st = {"source": self.source, "options": self.o.public(), "pieces": self.pieces, "tl_end": self.tl_end,
+                  "follow_base": self.follow_base,
                   "loud": [round(x, 2) for x in self.loud], "onset": [round(x, 5) for x in self.onset],
                   "done_iv": self.done_iv, "part": self.part, "emitted": self.emitted, "dropped": self.dropped[-50:],
+                  "wall": self.wall[-2000:], "lost": self.lost, "backfilled": round(self.backfilled, 1),
                   "status": self.status, "updated": time.time()}
             _write_json(self.state_path, st)
             _write_json(os.path.join(self.dir, "words.json"), {"offset": 0.0, "words": [w.to_dict() for w in self.words]})
@@ -600,15 +1082,23 @@ class LiveSession:
         d = probe_duration(self.source)
         if d is None:
             return 0.0
+        if self.follow_base is None:
+            # start near the live edge (like joining a stream), not by replaying the whole file
+            self.follow_base = max(0.0, d - self.o.from_edge) if self.o.from_edge >= 0 else 0.0
+            if self.follow_base:
+                self.event("started", detail=f"following from {report.fmt_hms(self.follow_base)} of the file "
+                                             f"(stream times below are + that)")
+        d -= self.follow_base
         added = 0.0
         # stay a few seconds behind the writer so we never read a half-written frame
         while d - self.tl_end >= self.o.segment + 2:
             a = self.tl_end
-            audio = decode_audio(self.source, start=a, duration=self.o.segment)
+            audio = decode_audio(self.source, start=a + self.follow_base, duration=self.o.segment)
             if len(audio) == 0:
                 break
             dur = len(audio) / SR
-            self._append(audio, {"file": None, "src": os.path.abspath(self.source), "src_off": round(a, 3),
+            self._append(audio, {"file": None, "src": os.path.abspath(self.source),
+                                 "src_off": round(a + self.follow_base, 3),
                                  "part": 0, "dur": round(dur, 3)})
             added += dur
         return added
@@ -628,6 +1118,14 @@ class LiveSession:
                 self.onset += [float(x) for x in signals.onset_per_second(sec, SR)]
             self._carry = whole[n * SR:]
             self.tl_end += len(audio) / SR
+            self.wall.append([round(self.tl_end, 2), round(time.time(), 2)])
+
+    def wall_at(self, t: float) -> Optional[float]:
+        """Wall-clock time at which stream second t had been recorded (for delay numbers)."""
+        for tl, wc in self.wall:
+            if tl >= t:
+                return wc
+        return None
 
     def _prune(self):
         """Keep ~context + setup minutes of audio in RAM and keep_min of pieces on disk."""
@@ -652,13 +1150,27 @@ class LiveSession:
 
     def audio_slice(self, a: float, b: float) -> np.ndarray:
         with self.lock:
-            ia = int(max(0.0, a - self.audio_t0) * SR)
-            ib = int(max(0.0, b - self.audio_t0) * SR)
-            return self.audio[ia:ib].copy()
+            if a >= self.audio_t0 - 0.01:
+                ia = int(max(0.0, a - self.audio_t0) * SR)
+                ib = int(max(0.0, b - self.audio_t0) * SR)
+                return self.audio[ia:ib].copy()
+            cover = [dict(p) for p in self.pieces if p["tl"] < b and p["tl"] + p["dur"] > a]
+        # already pruned from RAM: decode it again from the pieces still on disk
+        out = []
+        for p in cover:
+            if p.get("deleted") or not os.path.exists(p["src"]):
+                return np.zeros(0, dtype=np.float32)
+            s0 = max(0.0, a - p["tl"])
+            s1 = min(p["dur"], b - p["tl"])
+            try:
+                out.append(decode_audio(p["src"], start=p.get("src_off", 0.0) + s0, duration=s1 - s0))
+            except RuntimeError:
+                return np.zeros(0, dtype=np.float32)
+        return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
 
     # ---- transcription ----------------------------------------------------
-    def ensure_transcript(self, a: float, b: float, max_chunk: float = 30.0):
-        a = max(a, self.audio_t0)
+    def ensure_transcript(self, a: float, b: float, max_chunk: float = 30.0, from_disk: bool = False):
+        a = max(a, 0.0 if from_disk else self.audio_t0)
         b = min(b, self.tl_end)
         for ga, gb in missing(self.done_iv, a, b):
             t = ga
@@ -666,12 +1178,40 @@ class LiveSession:
                 e = min(gb, t + max_chunk)
                 if e < gb:
                     e = self._quiet_cut(t + max_chunk * 0.6, e)
-                words = self.transcriber(self.audio_slice(t, e), t)
+                audio = self.audio_slice(t, e)
+                if len(audio) < (e - t) * SR * 0.5:
+                    # gone from RAM and disk: remember it so it is reported, not silently missing
+                    with self.lock:
+                        self.lost = add_interval(self.lost, t, e)
+                        self.done_iv = add_interval(self.done_iv, t, e)
+                    t = e
+                    continue
+                words = self.transcriber(audio, t)
                 with self.lock:
                     fresh = [w for w in words if t - 0.05 <= w.start < e]
                     self.words = sorted(self.words + fresh, key=lambda w: w.start)
                     self.done_iv = add_interval(self.done_iv, t, e)
                 t = e
+
+    def gaps(self, horizon: Optional[float] = None) -> List[List[float]]:
+        """Seconds not transcribed yet in the last `horizon` s (default: the context window)."""
+        horizon = horizon or self.o.context_min * 60
+        return missing(self.done_iv, max(0.0, self.tl_end - horizon), self.tl_end - 1.0)
+
+    def backfill(self, budget: float = 30.0) -> float:
+        """Transcribe the newest skipped chunk (<= budget s). Run when the loop has nothing new
+        to do, so a slow whisper only delays the backfill, never the live edge. Returns the
+        seconds filled."""
+        if not self.o.backfill:
+            return 0.0
+        g = self.gaps()
+        if not g:
+            return 0.0
+        a, b = g[-1]
+        a = max(a, b - budget)
+        self.ensure_transcript(a, b, max_chunk=budget, from_disk=True)
+        self.backfilled += b - a
+        return b - a
 
     def _quiet_cut(self, lo: float, hi: float) -> float:
         """Cut at the quietest second between lo and hi so no word is split."""
@@ -712,8 +1252,56 @@ class LiveSession:
                     c[int(t) - lo] += 8      # chat literally asking for a clip
             if c.sum() > 0:
                 curves["chat"] = c
+        if self.vision is not None:
+            ge = [(e[0] - lo,) + tuple(e[1:]) for e in list(self.vision.events) if lo <= e[0] < n]
+            if ge:
+                curves["game"] = signals.events_to_curve(ge, n - lo, spread=4)
+            mo = self.vision.v.motion_curve(n - lo, lo)
+            if (mo > 0).sum() > 30:
+                curves["motion"] = mo
         combined, parts = signals.combine(curves)
         return lo, combined, parts
+
+    def game_events(self, lo: float = 0.0):
+        if self.vision is None:
+            return None
+        return [(e[0] - lo,) + tuple(e[1:]) for e in list(self.vision.events)]
+
+    STRONG_SCREEN = ("kill", "win", "wipe", "clutch")
+
+    def _late_screen_peak(self, lo: int, comb, last_peak: float) -> Optional[dict]:
+        """The screen reader runs behind the live edge (OCR is slow on a small CPU). A kill or
+        WIN it reports for a time the audio detector already passed would never become a
+        story: a quiet clutch (27 Nov: NARUTO 1v3, calm caster). Open the story there, unless
+        an emitted story or the minimum gap already covers that time."""
+        if self.vision is None:
+            return None
+        evs = list(self.vision.events)
+        done = getattr(self, "_screen_done", None)
+        if done is None:
+            done = self._screen_done = set()
+        # an event the audio scan has not passed yet stays for later (the 29 Nov TMG test lost
+        # its chicken dinner because events were marked seen before the scan reached them)
+        cand = [(i, e) for i, e in enumerate(evs) if i not in done and e[2] in self.STRONG_SCREEN
+                and e[0] < self.scanned_to]
+        if not cand:
+            return None
+        covered = [(c["start"], c["end"]) for c in self.emitted] + [(c.get("start", 0), c.get("end", 0))
+                                                                    for c in self.dropped if c.get("score", 0) >= 4]
+        best = None
+        for i, e in sorted(cand, key=lambda ie: (-ie[1][1], ie[1][0])):
+            t = float(e[0])
+            done.add(i)
+            if t < lo or abs(t - last_peak) < self.o.min_gap or any(a <= t <= b for a, b in covered):
+                continue
+            best = e
+            break
+        if best is None:
+            return None
+        i = int(best[0] - lo)
+        v = float(comb[i]) if 0 <= i < len(comb) else 0.0
+        return {"peak": float(best[0]), "value": max(v, 0.01), "opened": time.time(), "opened_at": self.tl_end,
+                "why": f"{best[2]} '{best[3]}'"}
 
     def tick(self):
         if self.tl_end < 90:          # warm-up: need a baseline of "normal" first
@@ -728,13 +1316,22 @@ class LiveSession:
         newest = len(comb) - 3          # ignore the last seconds (smoothing edge)
         last_peak = max((c["peak"] for c in self.emitted), default=-1e9)
         if self.pending is None:
+            late = self._late_screen_peak(lo, comb, last_peak)
+            if late is not None:
+                self.pending = late
+                self.event("spike", detail=f"screen {late['why']} at {report.fmt_hms(late['peak'])} "
+                                           f"(read {now - late['peak']:.0f}s later), building the story")
+                if mode == "gated":
+                    self.ensure_transcript(late["peak"] - self.o.target * 0.6 - 20,
+                                           min(now, late["peak"] + 30))
+                return
             look_from = max(0, int(self.scanned_to - lo) - 3)
             seg = comb[look_from:newest]
             if mode == "gated" and len(seg) and float(seg.max()) >= self.o.soft_trigger:
                 # something is building: transcribe it so speech cues can confirm (or not) the moment
                 i = int(np.argmax(seg)) + look_from
-                if missing(self.done_iv, lo + i - 25, now - 1.0):
-                    self.ensure_transcript(lo + i - 25, now - 1.0)
+                if missing(self.done_iv, lo + i - 25, min(now - 1.0, lo + i + 20)):
+                    self.ensure_transcript(lo + i - 25, min(now - 1.0, lo + i + 20))
                     lo, comb, parts = self.curves()
                     newest = len(comb) - 3
                     look_from = max(0, int(self.scanned_to - lo) - 3)
@@ -748,7 +1345,7 @@ class LiveSession:
                                     "opened_at": now}
                     self.event("spike", detail=f"peak {comb[i]:.2f} at {report.fmt_hms(t)}, waiting for the payoff")
                     if mode == "gated":   # get the setup words while we wait
-                        self.ensure_transcript(t - self.o.target * 0.6 - 20, now)
+                        self.ensure_transcript(t - self.o.target * 0.6 - 20, min(now, t + 30))
             return
         p = self.pending
         pi = int(p["peak"] - lo)
@@ -777,7 +1374,9 @@ class LiveSession:
     def _finish(self, p: dict, lo: int, comb: np.ndarray, parts: dict, why: str):
         now = self.tl_end
         setup_from = p["peak"] - self.o.max_len * 0.6 - 10
-        self.ensure_transcript(setup_from, now)
+        # only the story's own seconds: transcribing up to `now` after a long catch-up stalled
+        # the loop for 10+ minutes on the 29 Nov TMG test (900 s of audio in one blocking call)
+        self.ensure_transcript(setup_from, min(now, p["peak"] + self.o.payoff_max + 20))
         words = [w for w in self.words if w.start >= lo]
         rel_words = [Word(w.start - lo, w.end - lo, w.text, w.prob) for w in words]
         lo2, comb2, parts2 = self.curves()
@@ -789,10 +1388,19 @@ class LiveSession:
         idx = int(min(len(comb) - 1, max(0, pk_rel)))
         src = {k: round(float(v[idx]), 2) for k, v in parts.items() if idx < len(v)}
         peak = Peak(t=pk_rel, value=round(float(comb[idx]), 3), sources=src)
+        # (the plan line of a long story may be minutes back: those words are already there in
+        # "all" mode, and the idle-time backfill fills them in "gated" mode; transcribing 10 min
+        # here would stall the live edge again)
         sents = story.sentences_from_words(rel_words)
-        w = story.expand_window(peak, sents, target=self.o.target, max_len=self.o.max_len, min_len=self.o.min_len,
-                                media_end=float(now - lo))
-        w.start = max(w.start, self.audio_t0 - lo)
+        prev_end_abs = max([c["end"] for c in self.emitted], default=0.0)
+        if self.o.condense:
+            w = story.story_window(peak, sents, target=self.o.target, max_len=self.o.max_len, min_len=self.o.min_len,
+                                   media_end=float(now - lo), lookback=self.o.lookback,
+                                   not_before=max(0.0, prev_end_abs - lo), curve=comb)
+        else:
+            w = story.expand_window(peak, sents, target=self.o.target, max_len=self.o.max_len,
+                                    min_len=self.o.min_len, media_end=float(now - lo))
+        w.start = max(w.start, 0.0, (self.audio_t0 - lo) if not self.o.condense else 0.0)
         # never overlap a story that was already posted: start after it (at a sentence start), or merge into it
         prev_end = max([c["end"] for c in self.emitted], default=-1e9) - lo
         if w.start < prev_end:
@@ -804,10 +1412,56 @@ class LiveSession:
             w.start = starts[0] if starts else prev_end
             if w.end - w.start < self.o.min_len:
                 w.end = min(float(now - lo), w.start + self.o.min_len)
+        # fight-in-window: the screen says when the fight started (first kill / feed line /
+        # busy picture before it); the story must hold all of it plus a little setup
+        ge = self.game_events(lo)
+        fight = None
+        if ge is not None:
+            from . import vision as _v
+            mo = parts.get("motion")
+            raw_mo = self.vision.v.motion_curve(int(now - lo), lo) if self.vision else None
+            fight = _v.fight_span(ge, raw_mo, pk_rel, lookback=self.o.max_len * 0.8)
+            if fight is not None and not w.keep:
+                fa, fb = fight
+                need_a = max(0.0, fa - 10.0)
+                if need_a < w.start and w.end - need_a <= self.o.max_len:
+                    w.start = need_a
+                    self.event("fight", detail=f"window starts at the fight ({report.fmt_hms(fa + lo)}) not the shout")
+                if fb + 5.0 > w.end and fb + 5.0 - w.start <= self.o.max_len:
+                    w.end = min(float(now - lo), fb + 5.0)
+        recap = None
+        if ge is not None and self.o.recap:
+            from . import vision as _v
+            recap = _v.match_recap(ge, max(w.start, 0.0), w.end, self.o.max_len,
+                                   lookback=min(420.0, max(0.0, w.start)))
+            if recap and prev_end > -1e8:
+                recap = [pc for pc in recap if pc[0] >= prev_end] or None
+                if recap and len(recap) == 1:
+                    recap = None
+            if recap:
+                w.start = recap[0][0]
+                w.keep = recap
+                self.event("recap", detail=f"chicken dinner: added {len(recap) - 1} earlier kill piece(s) of the match")
         w.text = story.window_text(w, rel_words)
-        w.keep = story.trim_dead_air(w, rel_words)
-        score_window(w, comb, parts, rel_words, cues)
-        t = story_title(w, rel_words, cues, offset=lo)
+        condensed = bool(w.keep)   # story_window reached back for the plan line and condensed it
+        if recap:
+            pass
+        elif w.keep:   # condensed long story: drop pieces that the overlap rule moved out
+            w.keep = [[max(a, w.start), b] for a, b in w.keep if b > w.start + 0.5]
+            if ge is not None and fight is not None:   # never stitch an older, different fight in
+                from . import vision as _v
+                before = len(w.keep)
+                w.keep = _v.drop_other_fights(w.keep, ge, fight)
+                if len(w.keep) < before:
+                    self.event("fight", detail=f"dropped {before - len(w.keep)} piece(s) from an earlier fight")
+        else:
+            w.keep = story.trim_dead_air(w, rel_words, protect=fight)
+        raw_motion = self.vision.v.motion_curve(int(now - lo), lo) if self.vision is not None else None
+        if raw_motion is not None and (raw_motion > 0).sum() < 30:
+            raw_motion = None
+        score_window(w, comb, parts, rel_words, cues, game_events=ge, motion=raw_motion)
+        t = story_title(w, rel_words, cues, offset=lo, name=self.o.name, game=self.o.game,
+                        facts=w.facts or None, used=self.used_titles)
         ph = story_phases(w, comb)
         item = report.to_json([w], {}, offset=lo)["candidates"][0]
         item.update(t)
@@ -816,6 +1470,13 @@ class LiveSession:
         item["found_at_stream_time"] = round(now, 1)
         item["latency_after_payoff"] = round(max(0.0, now - item["end"]), 1)
         item["found_at"] = time.time()
+        item["condensed"] = condensed
+        item["output_seconds"] = round(sum(b - a for a, b in w.keep), 1) if w.keep else round(w.duration, 1)
+        pw = self.wall_at(item["peak"])
+        ew = self.wall_at(item["end"])
+        item["wall_peak"] = pw
+        item["wall_end"] = ew
+        item["delay_found"] = None if ew is None else round(item["found_at"] - ew, 1)
         item["files"] = {}
         if w.score < self.o.min_score:
             item["rank"] = None
@@ -824,19 +1485,25 @@ class LiveSession:
             self.save_state()
             return
         item["rank"] = len(self.emitted) + 1
+        item["fight"] = None if fight is None else [round(fight[0] + lo, 1), round(fight[1] + lo, 1)]
         self.emitted.append(item)
+        self.used_titles.append(item["title"])
         self.write_outputs()
         self.event("story", rank=item["rank"], score=item["score"], title=item["title"],
                    detail=f"{item['start_hms']} -> {item['end_hms']} ({item['duration']:.0f}s) {item['title']}")
         if self.o.cut or self.o.render:
-            try:
-                self.cut(item["rank"], render=self.o.render)
-            except Exception as e:
-                self.event("error", detail=f"cut #{item['rank']} failed: {e}")
+            if self.worker is None:     # created lazily (unit tests never start one)
+                self.worker = CutWorker(self)
+                self.worker.start()
+            self.worker.submit(item["rank"])
         self.save_state()
 
     # ---- outputs ----------------------------------------------------------
     def write_outputs(self):
+        with self.lock:
+            self._write_outputs()
+
+    def _write_outputs(self):
         meta = {"input_name": self.source, "offset": 0.0, "analysed_seconds": int(self.tl_end),
                 "signals": ["loudness", "onsets", "transcript cues", "speech density"] +
                            (["live chat"] if self.chat is not None and getattr(self.chat, "ok", False) else []),
@@ -855,45 +1522,104 @@ class LiveSession:
             _write_json(os.path.join(self.dir, "curve.json"), curve_payload(comb, parts, float(lo2)))
 
     def cut(self, rank: int, render: bool = False) -> dict:
-        c = next(x for x in self.emitted if x["rank"] == rank)
-        a, b = c["start"], c["end"]
+        """Source clip = the recorded pieces joined with stream copy (no re-encode, ready in
+        seconds even for 1080p60). Pieces start on keyframes, so the clip starts at the first
+        covering piece; clip_offset says where the story starts inside it. The render then
+        uses the exact story (and its condensed pieces)."""
+        with self.lock:
+            c = next(x for x in self.emitted if x["rank"] == rank)
+            a, b = c["start"], c["end"]
+            cover = [dict(p) for p in self.pieces if p["tl"] < b and p["tl"] + p["dur"] > a and not p.get("deleted")]
+            words = [x for x in self.words if a <= x.start <= b]
         out = os.path.join(self.dir, f"clip{rank:02d}.mp4")
-        cover = [p for p in self.pieces if p["tl"] < b and p["tl"] + p["dur"] > a and not p.get("deleted")]
         if not cover:
             raise RuntimeError("the recorded pieces for this story were already deleted")
+        t0 = time.time()
+        nice = ["nice", "-n", str(self.o.nice)] if self.o.nice and shutil.which("nice") else []
         srcs = {p["src"] for p in cover}
         if len(srcs) == 1 and self.o.follow:
             p0 = cover[0]
             s = p0["src_off"] + (a - p0["tl"])
-            _cut(p0["src"], out, s, s + (b - a))
+            # stream copy from the keyframe at or before the story start (seconds, not minutes:
+            # the 27 Nov test re-encoded here and one cut took 893 s)
+            clip_off = copy_cut_file(p0["src"], out, s, s + (b - a), prefix=nice)
         else:
             lst = os.path.join(self.dir, f".concat{rank:02d}.txt")
             with open(lst, "w", encoding="utf-8") as f:
                 for p in cover:
                     f.write("file '" + p["src"].replace("'", "'\\''") + "'\n")
-            joined = os.path.join(self.dir, f".joined{rank:02d}.ts")
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy",
-                            joined], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            _cut(joined, out, a - cover[0]["tl"], b - cover[0]["tl"])
-            for x in (lst, joined):
-                try:
-                    os.remove(x)
-                except OSError:
-                    pass
-        c["files"]["clip"] = os.path.basename(out)
+            subprocess.run(nice + copy_cut_cmd(lst, out), check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE)
+            try:
+                os.remove(lst)
+            except OSError:
+                pass
+            clip_off = max(0.0, a - cover[0]["tl"])
+        clip_ready = time.time()
+        # only a condensed long story is cut into pieces; a normal story renders whole (in a game,
+        # seconds without speech are often the action itself, so no dead-air trim here)
+        keep = (c.get("keep_pieces") if c.get("condensed") else None) or [[a, b]]
+        segs = [[round(x - a + clip_off, 3), round(y - a + clip_off, 3)] for x, y in keep]
+        with self.lock:
+            c["files"]["clip"] = os.path.basename(out)
+            c["clip_offset"] = round(clip_off, 3)
+            c["clip_ready_at"] = round(clip_ready, 2)
+            c["cut_seconds"] = round(clip_ready - t0, 1)
+            if c.get("wall_end"):
+                c["delay_clip"] = round(clip_ready - c["wall_end"], 1)
         w = Window(start=a, end=b, peak=Peak(t=c["peak"], value=0))
         with open(os.path.join(self.dir, f"clip{rank:02d}.srt"), "w", encoding="utf-8") as f:
-            f.write(report.window_srt(w, self.words))
+            f.write(report.window_srt(w, words))
         c["files"]["srt"] = f"clip{rank:02d}.srt"
+        self.event("cut", rank=rank, detail=f"{os.path.basename(out)} ({'re-encoded' if self.o.follow and clip_off == 0.0 and len(srcs) == 1 else 'stream copy'}, {c['cut_seconds']}s)")
+        with self.lock:
+            c["_render_args"] = {"segs": segs, "clip_off": clip_off}
         if render:
-            from .render import render as do_render
-            rel = [Word(x.start - a, x.end - a, x.text, x.prob) for x in self.words if a <= x.start <= b]
-            short = os.path.join(self.dir, f"short_rank{rank}.mp4")
-            do_render(out, 0.0, b - a, rel, short, facecam=self.o.facecam, gameplay=self.o.gameplay,
-                      hook=self.o.hook, captions=getattr(self.o, "captions", "clean") or "clean")
-            c["files"]["short"] = os.path.basename(short)
+            self.render_clip(rank)
         self.write_outputs()
-        self.event("cut", rank=rank, detail=os.path.basename(out))
+        return c
+
+    def render_clip(self, rank: int) -> dict:
+        """Render the cut clip of story #rank into the vertical Short (size-capped)."""
+        from .render import render as do_render
+        with self.lock:
+            c = next(x for x in self.emitted if x["rank"] == rank)
+            ra = c.get("_render_args") or {}
+            a, b = c["start"], c["end"]
+            words = [x for x in self.words if a <= x.start <= b]
+        clip_off = ra.get("clip_off", c.get("clip_offset", 0.0))
+        segs = ra.get("segs") or [[clip_off, clip_off + (b - a)]]
+        out = os.path.join(self.dir, c["files"].get("clip") or f"clip{rank:02d}.mp4")
+        clip_ready = c.get("clip_ready_at") or time.time()
+        rel = [Word(x.start - a + clip_off, x.end - a + clip_off, x.text, x.prob) for x in words]
+        short = os.path.join(self.dir, f"short_rank{rank}.mp4")
+        t0 = time.time()
+        do_render(out, segs[0][0], segs[-1][1], rel, short, facecam=self.o.facecam, gameplay=self.o.gameplay,
+                  hook=self.o.hook, captions=getattr(self.o, "captions", "clean") or "clean",
+                  segments=segs if len(segs) > 1 else None, nice=self.o.nice,
+                  max_mb=self.o.max_mb, fill=self.o.fill)
+        done = time.time()
+        with self.lock:
+            c["files"]["short"] = os.path.basename(short)
+            c["short_ready_at"] = round(done, 2)
+            c["render_seconds"] = round(done - t0, 1)
+            c["render_wait"] = round(t0 - clip_ready, 1)
+            if c.get("wall_end"):
+                c["delay_short"] = round(done - c["wall_end"], 1)
+            try:
+                c["short_mb"] = round(os.path.getsize(short) / 1e6, 1)
+            except OSError:
+                pass
+            try:
+                with open(short + ".layout.json", encoding="utf-8") as f:
+                    lay = json.load(f)
+                c["layout"] = {"facecam": lay.get("facecam"), "fill": lay.get("fill"), "notes": lay.get("notes")}
+            except (OSError, ValueError):
+                pass
+            c.pop("_render_args", None)
+        self.event("rendered", rank=rank, detail=f"{os.path.basename(short)} "
+                                                 f"({c.get('short_mb')} MB, {c['render_seconds']}s)")
+        self.write_outputs()
         return c
 
     def snapshot(self) -> dict:
@@ -912,10 +1638,25 @@ class LiveSession:
             self.chat.start()
         elif self.o.chat not in ("auto", "off", "", None):
             self.chat = FileChat(self.o.chat)
+        if is_url(self.source) and (not self.o.name or not self.o.game):
+            info = stream_info(self.source)
+            self.o.name = self.o.name or info.get("channel")
+            self.o.game = self.o.game or game_from_title(info.get("title", ""))
         if not self.o.follow:
             self.recorder = Recorder(self, self.source, self.o,
                                      start_offset=self.tl_end if not is_url(self.source) else 0.0)
             self.recorder.start()
+        if self.o.vision not in ("off", "", None):
+            try:
+                self.vision = VisionWorker(self)
+                self.vision.start()
+                from .vision import ocr_available
+                ocr_on = self.o.vision == "auto" and ocr_available()
+                self.event("vision", detail="screen reading on: motion" + (" + OCR (kill counter, alive, banners)"
+                                                                         if ocr_on else " (pip install rapidocr-onnxruntime for HUD/banner OCR)"))
+            except Exception as e:
+                self.vision = None
+                self.event("error", detail=f"screen reading off: {e}")
         self.event("started", detail=f"{self.source} -> {self.dir} (whisper {self.o.model}, mode {self.mode})")
         idle = 0.0
         last_save = time.time()
@@ -927,8 +1668,12 @@ class LiveSession:
                 if added:
                     idle = 0.0
                     self.tick()
+                    if self.ingest_pending() == 0 and self.tl_end >= 90:
+                        self.backfill()
                 else:
                     idle += self.o.step
+                    if self.tl_end >= 90 and self.backfill():
+                        continue
                 if time.time() - last_save > 30:
                     self.save_state()
                     self.write_outputs()
@@ -952,9 +1697,19 @@ class LiveSession:
             self.shutdown()
         return {"stories": self.emitted, "dropped": self.dropped, "dir": self.dir}
 
+    def ingest_pending(self) -> int:
+        """How many finished pieces wait to be decoded (0 = analysis is at the live edge)."""
+        if self.o.follow:
+            return 0
+        return sum(1 for _, name, _, _ in self._listed_pieces() if name not in self.seen_files)
+
     def shutdown(self):
         if self.recorder:
             self.recorder.stop()
+        self.ingest()       # the last pieces ffmpeg closed on exit
+        self.finished_ingest = True
+        if self.vision is not None and self.vision.is_alive():
+            self.vision.join(timeout=120)
         if self.chat is not None and hasattr(self.chat, "stop_ev"):
             self.chat.stop_ev.set()
         # close a story that was still waiting for its payoff
@@ -966,6 +1721,14 @@ class LiveSession:
         self.status = "ended" if not (self.recorder and self.recorder.error) else "error"
         if self.recorder and self.recorder.error:
             self.event("error", detail=self.recorder.error)
+        if self.worker is not None:   # finish every queued cut / render before exiting
+            self.status = "finishing renders"
+            self.write_outputs()
+            self.worker.drain()
+            self.status = "ended" if not (self.recorder and self.recorder.error) else "error"
+        if self.lost:
+            self.event("gap", detail=f"{sum(b - a for a, b in self.lost):.0f}s could not be transcribed: "
+                                     + ", ".join(f"{report.fmt_hms(a)}-{report.fmt_hms(b)}" for a, b in self.lost[:5]))
         self.write_outputs()
         self.save_state()
         self.event("finished", detail=f"{len(self.emitted)} stories, {len(self.dropped)} dropped")
@@ -974,10 +1737,63 @@ class LiveSession:
         self.stop_ev.set()
 
 
-def _cut(src: str, out: str, a: float, b: float):
-    """Accurate cut; video is re-encoded fast so a clip is ready seconds after the payoff."""
+def copy_cut_cmd(concat_list: str, out: str) -> List[str]:
+    """Join recorded MPEG-TS pieces into one mp4 without re-encoding."""
+    return ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
+            "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            "-movflags", "+faststart", out]
+
+
+def keyframe_before(src: str, t: float, window: float = 12.0) -> Optional[float]:
+    """Time (seconds from the file start, like -ss) of the last video keyframe at or before t.
+    Reads only a few seconds of packets around t, so it is fast on a 9 GB recording."""
+    try:
+        st = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", src],
+                            capture_output=True, text=True, timeout=30).stdout.strip()
+        t0 = float(st or 0.0)
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals",
+                              f"{t0 + max(0.0, t - window):.3f}%{t0 + t + 0.05:.3f}", "-show_entries",
+                              "packet=pts_time,flags", "-of", "csv=p=0", src],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (subprocess.SubprocessError, ValueError, OSError):
+        return None
+    best = None
+    for line in out.splitlines():
+        parts = line.strip().split(",")
+        if len(parts) < 2 or "K" not in parts[1]:
+            continue
+        try:
+            k = float(parts[0]) - t0
+        except ValueError:
+            continue
+        if k <= t + 0.05 and (best is None or k > best):
+            best = k
+    return best
+
+
+def copy_cut_file(src: str, out: str, a: float, b: float, prefix: Optional[List[str]] = None) -> float:
+    """Stream-copy src[a:b] into out, starting at the keyframe before a. Returns where the
+    story starts inside the clip (a - keyframe). Falls back to an accurate re-encode only if
+    no keyframe can be found (returns 0.0 then)."""
+    k = keyframe_before(src, a)
+    if k is None:
+        _cut(src, out, a, b, prefix=prefix)
+        return 0.0
+    k = max(0.0, k)
+    cmd = list(prefix or []) + ["ffmpeg", "-v", "error", "-y", "-ss", f"{k:.3f}", "-i", src, "-t", f"{b - k:.3f}",
+                                "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                                "-movflags", "+faststart", out]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1000:
+        _cut(src, out, a, b, prefix=prefix)
+        return 0.0
+    return round(a - k, 3)
+
+
+def _cut(src: str, out: str, a: float, b: float, prefix: Optional[List[str]] = None):
+    """Accurate cut of a followed file (the only case that cannot use whole pieces)."""
     a = max(0.0, a)
-    cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{max(0.0, a - 5):.3f}", "-i", src, "-ss",
+    cmd = list(prefix or []) + ["ffmpeg", "-v", "error", "-y", "-ss", f"{max(0.0, a - 5):.3f}", "-i", src, "-ss",
            f"{a - max(0.0, a - 5):.3f}", "-t", f"{b - a:.3f}", "-map", "0:v:0?", "-map", "0:a:0?",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out]

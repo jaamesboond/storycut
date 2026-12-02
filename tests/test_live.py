@@ -179,3 +179,93 @@ class SessionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CatchUpTests(unittest.TestCase):
+    """29 Nov TMG live test: after a catch-up, closing one story transcribed every second up
+    to the live edge in one blocking call and the loop stalled for 10+ minutes."""
+
+    def test_finishing_a_story_transcribes_only_its_own_seconds(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = make_session(d, min_score=0.0)
+            ft = FakeTranscriber([Word(t, t + 0.4, "talk") for t in np.arange(0, 1200, 0.6)])
+            s.transcriber = ft
+            rng = np.random.default_rng(1)
+            secs = []
+            for i in range(1200):            # 20 minutes arrive at once (catch-up)
+                db = -6.0 if 300 <= i < 308 else -35.0
+                secs.append((rng.standard_normal(live.SR) * 10 ** (db / 20.0)).astype(np.float32))
+            s._append(np.concatenate(secs), {"file": None, "src": "/nope.ts", "src_off": 0.0, "part": 0,
+                                             "dur": 1200.0})
+            for _ in range(4):
+                s.tick()
+            covered = sum(b - a for a, b in s.done_iv)
+            self.assertLess(covered, 450, s.done_iv)
+            self.assertLess(max(o + n for o, n in ft.calls), 420)
+
+
+class FromEdgeTests(unittest.TestCase):
+    def test_follow_from_edge_starts_near_the_end(self):
+        import shutil
+        import subprocess
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg missing")
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "grow.ts")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=40",
+                            "-c:a", "aac", "-f", "mpegts", src], check=True)
+            s = live.LiveSession(src, live.LiveOptions(out_dir=os.path.join(d, "o"), log=False, follow=True,
+                                                       from_edge=12.0, vision="off"))
+            added = s.ingest()
+            self.assertGreater(s.follow_base, 25.0)
+            self.assertLess(added, 15.0)
+            self.assertAlmostEqual(s.pieces[0]["src_off"], s.follow_base, places=2)
+
+
+class LateScreenTests(unittest.TestCase):
+    def test_screen_event_ahead_of_the_scan_is_kept_for_later(self):
+        """29 Nov TMG: the chicken dinner was read while the audio scan was behind it, marked
+        seen, and never opened a story."""
+        class V:
+            events = []
+        with tempfile.TemporaryDirectory() as d:
+            s = make_session(d)
+            s.vision = V()
+            V.events = [(682.0, 6.0, "win", "chicken dinner")]
+            comb = np.zeros(1200)
+            s.scanned_to = 600.0                     # scan has not reached the win yet
+            self.assertIsNone(s._late_screen_peak(0, comb, -1e9))
+            s.scanned_to = 900.0                     # now it has: the win opens a story
+            p = s._late_screen_peak(0, comb, -1e9)
+            self.assertIsNotNone(p)
+            self.assertEqual(682.0, p["peak"])
+            self.assertIsNone(s._late_screen_peak(0, comb, -1e9))   # but only once
+
+
+class RecapLiveTests(unittest.TestCase):
+    def test_chicken_dinner_story_shows_the_earlier_kills(self):
+        class FV:
+            events = [(390.0, 2.5, "kill", "kills 2->3"), (408.0, 2.5, "kill", "kills 3->4"),
+                      (498.0, 2.5, "kill", "kills 4->5"), (677.0, 6.0, "win", "chicken dinner")]
+
+            class v:
+                @staticmethod
+                def motion_curve(n, lo=0):
+                    return np.ones(n)
+        with tempfile.TemporaryDirectory() as d:
+            s = make_session(d)              # default min_score: the lone kills are dropped
+            s.vision = FV()
+            s.transcriber = FakeTranscriber([Word(t, t + 0.4, "talk") for t in np.arange(0, 800, 0.7)])
+            rng = np.random.default_rng(2)
+            for a in range(0, 760, 6):
+                secs = [(rng.standard_normal(live.SR) * 10 ** ((-6.0 if 675 <= i < 682 else -35.0) / 20.0))
+                        .astype(np.float32) for i in range(a, a + 6)]
+                s._append(np.concatenate(secs), {"file": None, "src": "/nope.ts", "src_off": float(a),
+                                                 "part": 0, "dur": 6.0})
+                s.tick()
+            wins = [c for c in s.emitted + s.dropped if c["start"] <= 677 <= c["end"]]
+            self.assertTrue(wins, [e["detail"] for e in s.events if e.get("detail")][-8:])
+            c = wins[0]
+            self.assertTrue(any(a <= 498 <= b for a, b in c["keep_pieces"]), c["keep_pieces"])
+            self.assertIn("CHICKEN DINNER With 5 Kills", c["title"])
+            self.assertIsNotNone(c["rank"])          # emitted, not dropped

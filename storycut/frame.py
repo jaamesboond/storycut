@@ -32,6 +32,8 @@ def cv2_module():
     if _CV2 is None:
         try:
             import cv2  # type: ignore
+            if not hasattr(cv2, "CascadeClassifier") or not hasattr(cv2, "data"):
+                raise ImportError("this OpenCV build has no Haar cascades")
             _CV2 = cv2
         except Exception:
             _CV2 = False
@@ -70,12 +72,16 @@ def sample_seek(src: str, start: float, dur: float, n: int = 12, width: int = 96
     out, times = [], []
     for i in range(n):
         t = (i + 0.5) * dur / n
+        # no check=True: a damaged packet in a live recording (ffmpeg exit 69) must cost one
+        # sample, not the whole render
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start + t):.3f}", "-i", src,
                               "-frames:v", "1", "-vf", f"scale={width}:{h}", "-f", "rawvideo", "-pix_fmt",
-                              "rgb24", "-"], capture_output=True, check=True).stdout
+                              "rgb24", "-"], capture_output=True).stdout
         if len(raw) >= width * h * 3:
             out.append(np.frombuffer(raw[: width * h * 3], dtype=np.uint8).reshape(h, width, 3))
             times.append(t)
+    if not out:
+        raise RuntimeError(f"could not decode any frame of {src} at {start:.0f}s")
     return np.stack(out), np.array(times), sw / width
 
 
@@ -259,6 +265,20 @@ def motion_score(frames, box: Box) -> float:
     return float(reg.std(axis=0).mean()) if reg.size else 0.0
 
 
+def liveness(frames, box: Box, still: float = 1.2, jump: float = 35.0) -> float:
+    """Share of consecutive sample pairs in which the face area moves a LITTLE. A real camera
+    changes a bit between almost every pair (talking, breathing, head turns). A photo inside a
+    broadcast graphic is frozen for many pairs and then jumps when the graphic changes; a game
+    character is replaced by the scene. Only small, steady change counts."""
+    g = gray(frames)
+    x, y, w, h = box
+    reg = g[:, max(y, 0):y + h, max(x, 0):x + w]
+    if reg.shape[0] < 3 or reg.size == 0:
+        return 1.0
+    d = np.abs(np.diff(reg, axis=0)).mean(axis=(1, 2))
+    return float(((d > still) & (d < jump)).mean())
+
+
 def edge_prior(frames, box: Box) -> float:
     """Streamer cams sit near an edge or corner of the picture: 1.0 there, 0.4 mid-screen."""
     h, w = frames.shape[1:3]
@@ -269,13 +289,15 @@ def edge_prior(frames, box: Box) -> float:
     return 1.0 if near else 0.4
 
 
-def stable_face(frames, min_share: float = 0.15, min_persist: float = 0.05, min_motion: float = 1.5) -> Optional[Box]:
-    """The streamer's face: frequent, alive (moves a little), on a still overlay, near an
-    edge of the picture. None if no face qualifies."""
+def stable_face(frames, min_share: float = 0.3, min_persist: float = 0.05, min_motion: float = 1.5,
+                min_live: float = 0.5) -> Optional[Box]:
+    """The streamer's face: frequent (in at least min_share of the samples), alive (moves a
+    little between most samples, see liveness()), on a still overlay, near an edge of the
+    picture. None if no face qualifies: then the render uses the no-facecam layout."""
     best, best_s = None, 0.0
     for b, n in face_clusters(frames, min_share):
         per, mot = persistent_score(frames, b), motion_score(frames, b)
-        if per < min_persist or mot < min_motion:
+        if per < min_persist or mot < min_motion or liveness(frames, b) < min_live:
             continue
         sc = n * per * edge_prior(frames, b)
         if sc > best_s:
@@ -295,7 +317,8 @@ def _persistent_edges(frames):
 
 
 def facecam_rect(frames, face: Box, content: Optional[Box] = None, edge_thr: float = 7.0,
-                 cell: int = 8, density: float = 0.2, reach: float = 5.0) -> Box:
+                 cell: int = 8, density: float = 0.2, reach: float = 5.0, max_w: float = 3.2,
+                 max_h: float = 3.6) -> Box:
     """Box around the streamer's camera, whatever its shape.
 
     Edges that stay put across frames (while the game keeps moving) belong to overlays.
@@ -335,27 +358,276 @@ def facecam_rect(frames, face: Box, content: Optional[Box] = None, edge_thr: flo
     y0, y1 = min(ys) * cell, (max(ys) + 1) * cell
     x0, y0 = max(x0, cx0), max(y0, cy0)
     x1, y1 = min(x1, cx0 + cw), min(y1, cy0 + ch)
+    # a webcam is a few face-widths wide: static HUD buttons next to an unframed camera are
+    # persistent edges too and used to drag the box far into the game (TMG MARKHOR test)
+    fcx, fcy = fx + fw / 2.0, fy + fh / 2.0
+    mw, mh = max_w * fw, max_h * fh
+    if x1 - x0 > mw:
+        a = int(max(x0, min(fcx - mw / 2, x1 - mw)))
+        x0, x1 = a, int(a + mw)
+    if y1 - y0 > mh:
+        a = int(max(y0, min(fcy - mh * 0.45, y1 - mh)))
+        y0, y1 = a, int(a + mh)
     return trim_dark(frames, (x0, y0, x1 - x0, y1 - y0))
+
+
+def snap_to_frame(frames, face: Box, content: Optional[Box] = None, thr: float = 6.0,
+                  need: float = 0.7) -> Optional[Box]:
+    """A boxed webcam overlay has straight borders that never move while the game behind
+    them does. Look for the nearest persistent vertical line on each side of the face and the
+    nearest persistent horizontal line above/below it (or the picture edge). Returns the box
+    when at least the two inner borders (towards the game) are found, else None.
+    Analysis pixels."""
+    h, w = frames.shape[1:3]
+    cx0, cy0, cw, ch = content or (0, 0, w, h)
+    gx, gy = _persistent_edges(frames)
+    fx, fy, fw, fh = face
+    r0, r1 = max(cy0, fy - fh // 2), min(cy0 + ch - 1, fy + fh + fh // 2)
+    c0, c1 = max(cx0, fx - fw // 2), min(cx0 + cw - 1, fx + fw + fw // 2)
+
+    def vline(x):
+        if x < 1 or x >= gx.shape[1] - 1:
+            return 0.0
+        col = gx[r0:r1, max(0, x - 1):x + 2].max(axis=1)
+        return float((col > thr).mean()) if col.size else 0.0
+
+    def hline(y):
+        if y < 1 or y >= gy.shape[0] - 1:
+            return 0.0
+        row = gy[max(0, y - 1):y + 2, c0:c1].max(axis=0)
+        return float((row > thr).mean()) if row.size else 0.0
+
+    reach_x, reach_y = int(2.2 * fw), int(1.6 * fh)
+    mx, my = fx + fw // 2, fy + fh // 2      # search outwards from the face centre (a skin box
+                                              # can spill over the border itself)
+
+    def thin(f, v):        # a border is a thin line: strong here, weak 3 px either side
+        a = f(v)
+        return a >= need and min(f(v - 3), f(v + 3)) < 0.6 * a
+
+    right = next((x for x in range(mx, min(cx0 + cw - 1, fx + fw + reach_x)) if thin(vline, x)), None)
+    left = next((x for x in range(mx, max(cx0, fx - reach_x), -1) if thin(vline, x)), None)
+    top = next((y for y in range(my, max(cy0, fy - reach_y), -1) if thin(hline, y)), None)
+    bottom = next((y for y in range(my, min(cy0 + ch - 1, fy + fh + reach_y)) if thin(hline, y)), None)
+    near_l, near_r = fx - cx0 < 1.5 * fw, (cx0 + cw) - (fx + fw) < 1.5 * fw
+    near_t, near_b = fy - cy0 < 1.2 * fh, (cy0 + ch) - (fy + fh) < 1.2 * fh
+    x0 = left if left is not None else (cx0 if near_l else None)
+    x1 = right if right is not None else (cx0 + cw if near_r else None)
+    y0 = top if top is not None else (cy0 if near_t else None)
+    y1 = bottom if bottom is not None else (cy0 + ch if near_b else None)
+    if None in (x0, x1, y0, y1):
+        return None
+    if (left is None and right is None) or (top is None and bottom is None):
+        return None    # no real border found at all: not a boxed webcam
+    x0, y0 = int(x0) + 1, int(y0) + 1
+    bw, bh = int(x1) - x0, int(y1) - y0
+    if bw < fw * 1.1 or bh < fh * 1.1:
+        return None
+    return x0, y0, bw, bh
+
+
+def overlay_band_top(frames, rect: Box, from_y: int, thr: float = 12.0, row_frac: float = 0.15,
+                     win: int = 12, need: int = 4) -> Optional[int]:
+    """First row (analysis pixels) at or below from_y where a sponsor/name banner starts inside
+    rect: a stack of rows full of persistent HORIZONTAL edges (text, banner borders) across the
+    camera width. Shoulders and shirts have almost none. None if no band is found."""
+    x, y, w, h = rect
+    _, gy = _persistent_edges(frames)
+    y0, y1 = max(from_y, y), min(y + h, gy.shape[0])
+    if y1 - y0 < win or w < 8:
+        return None
+    fr = (gy[y0:y1, x:x + w] > thr).mean(axis=1)
+    for i in range(len(fr) - win + 1):
+        if fr[i] >= row_frac and (fr[i:i + win] >= row_frac * 0.8).sum() >= need:
+            return y0 + max(0, i - 2)
+    return None
+
+
+def is_framed(frames, rect: Box, thr: float = 7.0, share: float = 0.6) -> bool:
+    """True when the camera has straight persistent side borders (a boxed webcam overlay);
+    False for a green-screen cut-out whose outline is the person's silhouette."""
+    x, y, w, h = rect
+    gx, _ = _persistent_edges(frames)
+    hits = 0
+    sides = 0
+    for col in (x - 1, x + w - 1):
+        if 1 <= col < gx.shape[1] - 1:
+            sides += 1
+            band = gx[y:y + h, max(0, col - 2):col + 3].max(axis=1)
+            hits += float((band > thr).mean()) >= share
+    return sides > 0 and hits == sides
+
+
+def refine_facecam(frames, rect: Box, face: Box, content: Box, headroom: float = 0.65) -> dict:
+    """Fix the two errors a flood-filled camera box makes on cut-out cams:
+      * the top sits on the forehead: give the head room for hair / headphones;
+      * the bottom swallows the sponsor banner under the streamer: stop above it.
+    Also returns the area a tracking window may use: a boxed webcam keeps its box, a
+    cut-out may widen into the gameplay next to it so the crop is not a tight zoom on the
+    mic. Analysis pixels."""
+    x, y, w, h = rect
+    fx, fy, fw, fh = face
+    cx, cy, cw, ch = content
+    top = max(cy, min(y, int(fy - headroom * fw)))
+    bottom = y + h
+    band = overlay_band_top(frames, (x, top, w, bottom - top), int(fy + 0.75 * fh))
+    if band is not None and band > fy + fh * 0.5:
+        bottom = max(int(fy + fh * 0.5), band - 4)   # a little margin: logos poke above the band
+    out = (x, top, w, max(8, bottom - top))
+    framed = is_framed(frames, rect)
+    if framed:
+        bounds = out
+    else:
+        grow = int(0.5 * w)
+        bx0 = max(cx, x - (grow if x - cx > grow else 0))
+        bx1 = min(cx + cw, x + w + grow)
+        bounds = (bx0, top, bx1 - bx0, out[3])
+    return {"facecam": out, "bounds": bounds, "framed": framed, "banner": band}
+
+
+def _runs(mask_1d) -> Tuple[int, int]:
+    """Longest run of True: (length, start index)."""
+    best, best_i, cur, cur_i = 0, 0, 0, 0
+    for i, v in enumerate(mask_1d):
+        if v:
+            if cur == 0:
+                cur_i = i
+            cur += 1
+            if cur > best:
+                best, best_i = cur, cur_i
+        else:
+            cur = 0
+    return best, best_i
+
+
+def corner_cam(frames, thr: float = 6.0, min_area: float = 0.03, max_area: float = 0.25,
+               min_live: float = 0.25, min_skin: float = 0.05) -> Optional[Box]:
+    """A boxed webcam stuck to a corner, found from its BORDERS, not the face: the skin-colour
+    face finder misses a streamer who looks down at his phone (29 Nov TMG test: the cam was
+    never found, or found shifted onto the donation ticker above it). The box has one long
+    persistent vertical border towards the game and one persistent horizontal border, the
+    picture inside is alive (moves a little between samples) and has some skin. Analysis px."""
+    h, w = frames.shape[1:3]
+    gx, gy = _persistent_edges(frames)
+    best, best_sc = None, 0.0
+    skin = np.mean([skin_mask(f) for f in frames[:: max(1, len(frames) // 6)]], axis=0)
+    for side in ("left", "right"):
+        xs = range(int(0.08 * w), int(0.45 * w)) if side == "left" else range(int(0.55 * w), int(0.92 * w))
+        for vert in ("bottom", "top"):
+            ya, yb = (h // 2, h) if vert == "bottom" else (0, h // 2)
+            cand = []
+            for x in xs:
+                col = gx[ya:yb, max(0, x - 1):x + 2].max(axis=1) > thr
+                n, i0 = _runs(col)
+                if n >= 0.12 * h:
+                    cand.append((n, x, ya + i0))
+            if not cand:
+                continue
+            n, x, y_run = max(cand)
+            x0, x1 = (0, x + 1) if side == "left" else (x + 1, w)
+            # horizontal border: the persistent row across the cam width nearest the run's end
+            def hshare(y):
+                if y < 1 or y >= gy.shape[0]:
+                    return 0.0
+                return float((gy[max(0, y - 1):y + 2, x0:x1].max(axis=0) > thr).mean())
+            colv = gx[:, max(0, x - 1):x + 2].max(axis=1)
+            if vert == "bottom":
+                # the border fades where a dark shirt/chair meets it: follow it up with a lower
+                # threshold until it really ends, then take the strongest row near that end
+                y, gap, last = y_run, 0, y_run
+                while y > 1 and gap <= 6:
+                    y -= 1
+                    if colv[y] > thr * 0.4:
+                        last, gap = y, 0
+                    else:
+                        gap += 1
+                ys = [yy for yy in range(max(1, last - 6), min(h - 2, last + 10)) if hshare(yy) >= 0.5]
+                if not ys:
+                    continue
+                m = max(hshare(yy) for yy in ys)
+                top = max(yy for yy in ys if hshare(yy) >= 0.85 * m) + 1   # the lowest strong row:
+                # text right above the cam (a donation ticker) also makes horizontal edges
+                low = [y for y in range(top + int(0.12 * h), h - 1) if hshare(y) >= 0.75]
+                bottom = low[0] if low else h
+                box = (x0, top, x1 - x0, bottom - top)
+            else:
+                end = y_run + n
+                ys = [y for y in range(max(1, end - 12), min(h - 2, end + 12)) if hshare(y) >= 0.6]
+                if not ys:
+                    continue
+                bottom = max(ys, key=hshare)
+                box = (x0, 0, x1 - x0, bottom)
+            bx, by, bw, bh = box
+            area = bw * bh / float(w * h)
+            if not (min_area <= area <= max_area) or not (0.5 <= bw / max(bh, 1) <= 2.4):
+                continue
+            live = liveness(frames, box)
+            sk = float(skin[by:by + bh, bx:bx + bw].mean())
+            if live < min_live or sk < min_skin:
+                continue
+            sc = n / h + live + min(sk, 0.3) + (0.5 if vert == "bottom" else 0.0)   # cams sit low far more often
+            if sc > best_sc:
+                best, best_sc = box, sc
+    return best
 
 
 def detect_layout(src: str, start: float, dur: float, samples: int = 24) -> dict:
     """Find the facecam overlay and the game area. Returns source-pixel boxes:
     {'facecam': (x,y,w,h) or None, 'gameplay': (x,y,w,h), 'face': (x,y,w,h) or None,
-     'method': 'opencv'|'skin'}"""
+     'cam_bounds': area a tracking window may use, 'framed': bool, 'method': 'opencv'|'skin'}"""
     frames, _, scale = sample_seek(src, start, dur, n=samples, width=960)
-    content = trim_dark(frames, content_box(frames), max_frac=0.05)
+    content = sane_content(frames, trim_dark(frames, content_box(frames), max_frac=0.05))
     face = stable_face(frames)
-    res = {"method": "opencv" if cv2_module() else "skin", "face": None, "facecam": None}
+    res = {"method": "opencv" if cv2_module() else "skin", "face": None, "facecam": None,
+           "cam_bounds": None, "framed": None}
     gx, gy, gw, gh = content
+    # a boxed corner cam found from its borders beats a skin box that could not be snapped to a
+    # frame (29 Nov TMG: the face box slid up onto the donation ticker above the webcam)
+    snapped_face = snap_to_frame(frames, face, content) if face is not None else None
+    if snapped_face is None:
+        cam = corner_cam(frames)
+        if cam is not None:
+            res.update({"facecam": to_src(cam, scale), "cam_bounds": to_src(cam, scale), "framed": True,
+                        "banner_y": None, "gameplay": to_src(content, scale), "snapped": True,
+                        "method": res["method"] + "+borders"})
+            return res
     if face is not None:
+        snapped = snapped_face
+        if snapped is not None:
+            res["facecam"] = to_src(snapped, scale)
+            res["cam_bounds"] = res["facecam"]
+            res["framed"] = True
+            res["banner_y"] = None
+            res["face"] = to_src(face, scale)
+            res["gameplay"] = to_src(content, scale)
+            res["snapped"] = True
+            return res
         rect = facecam_rect(frames, face, content)
         fr = rect[2] * rect[3] / float(gw * gh)
         # a "facecam" covering most of the picture is a just-chatting / IRL layout: no split
         if fr < 0.6:
-            res["facecam"] = to_src(rect, scale)
+            ref = refine_facecam(frames, rect, face, content)
+            res["facecam"] = to_src(ref["facecam"], scale)
+            res["cam_bounds"] = to_src(ref["bounds"], scale)
+            res["framed"] = ref["framed"]
+            res["banner_y"] = None if ref["banner"] is None else int(round(ref["banner"] * scale))
         res["face"] = to_src(face, scale)
     res["gameplay"] = to_src(content, scale)
     return res
+
+
+def sane_content(frames, box: Box) -> Box:
+    """Letterbox bars are symmetric. A one-sided 'bar' is a dark game scene (night, a cave),
+    not a bar: then keep the full picture on that axis."""
+    h, w = frames.shape[1:3]
+    x, y, bw, bh = box
+    top, bot = y, h - (y + bh)
+    left, right = x, w - (x + bw)
+    if abs(top - bot) > max(8, 0.25 * max(top, bot)):
+        y, bh = 0, h
+    if abs(left - right) > max(8, 0.25 * max(left, right)):
+        x, bw = 0, w
+    return x, y, bw, bh
 
 
 def to_src(b: Box, scale: float) -> Box:
@@ -419,7 +691,7 @@ def sample_region(src: str, start: float, dur: float, box: Box, fps: float = 2.0
 
 
 def track_face(src: str, start: float, dur: float, cam: Box, aspect: float, fps: float = 3.0,
-               max_zoom: float = 1.5) -> dict:
+               max_zoom: float = 1.5, bounds: Optional[Box] = None) -> dict:
     """Follow the face inside the facecam box. Returns {'w','h','keys': [(t, x, y)]} in
     source pixels, with t relative to start. Falls back to a centred static window."""
     cx, cy, cw, ch = cam
@@ -439,7 +711,10 @@ def track_face(src: str, start: float, dur: float, cam: Box, aspect: float, fps:
             centres.append(None)
     found = [c for c in centres if c]
     face_w = float(np.median(sizes)) if sizes else None
-    ww, wh = fit_window(cam, aspect, face_w, max_zoom=max_zoom)
+    # the window may use a wider area than the camera itself (cut-out cams: see refine_facecam)
+    if bounds:
+        cx, cy, cw, ch = bounds
+    ww, wh = fit_window((cx, cy, cw, ch), aspect, face_w, max_zoom=max_zoom)
     base = {"w": ww, "h": wh, "found": len(found), "samples": len(centres), "face_w": face_w}
     if not found:
         return dict(base, keys=[(0.0, cx + (cw - ww) // 2, cy + (ch - wh) // 2)])

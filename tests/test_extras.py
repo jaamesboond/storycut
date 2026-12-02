@@ -70,11 +70,11 @@ class TestCaptionPresets(unittest.TestCase):
 
     def test_positions(self):
         self.assertEqual(render.caption_y("seam"), 1040)
-        self.assertEqual(render.caption_y("seam", split=False), 1850)
+        self.assertEqual(render.caption_y("seam", split=False), 1900)
         self.assertEqual(render.caption_y("top"), 420)
         self.assertEqual(render.caption_y("middle"), 1280)
         ass = render.build_ass(WORDS, preset="clean", position="lower-third")
-        self.assertIn("\\pos(720,1850)", ass)
+        self.assertIn("\\pos(720,1900)", ass)
 
     def test_unknown_preset(self):
         with self.assertRaises(ValueError):

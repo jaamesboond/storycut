@@ -69,6 +69,7 @@ def to_json(windows: Sequence[Window], meta: dict, offset: float = 0.0) -> dict:
             "reasons": w.reasons,
             "keep_pieces": [[round(a + offset, 2), round(b + offset, 2)] for a, b in w.keep],
             "llm": w.llm,
+            "facts": getattr(w, "facts", {}) or {},
             "transcript": w.text,
         })
     return {"meta": meta, "candidates": items}
